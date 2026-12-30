@@ -1,0 +1,38 @@
+name: Wii U build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [wiiu-port]
+
+jobs:
+  wiiu:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitppc:latest
+    steps:
+      - name: Install host tools
+        run: |
+          apt-get update
+          apt-get install -y build-essential git
+          dkp-pacman -S --needed --noconfirm wiiu-dev
+
+      - uses: actions/checkout@v4
+
+      - name: Build the core
+        run: make -j"$(nproc)" platform=wiiu
+
+      - name: Get RetroArch
+        run: git clone --depth 1 https://github.com/libretro/RetroArch.git "$RUNNER_TEMP/RetroArch"
+
+      # The .large.rpx is an uncompressed RPX. Building it directly avoids
+      # needing wiiurpxtool for the compression step.
+      - name: Link RetroArch with the core
+        run: |
+          cp virtualjaguar_libretro_wiiu.a "$RUNNER_TEMP/RetroArch/libretro_wiiu.a"
+          make -C "$RUNNER_TEMP/RetroArch" -f Makefile.wiiu -j"$(nproc)" objs/wiiu/retroarch_wiiu.large.rpx
+          cp "$RUNNER_TEMP/RetroArch/objs/wiiu/retroarch_wiiu.large.rpx" virtualjaguar_wiiu.rpx
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: virtualjaguar-wiiu
+          path: virtualjaguar_wiiu.rpx

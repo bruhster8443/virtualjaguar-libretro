@@ -67,7 +67,7 @@ endif
 # want to measure it.
 #
 # Override on the command line to test: `make OPT_LEVEL=-O2`.
-OPT_O3_PLATFORMS := unix osx win ios-arm64 ios9 tvos-arm64 \
+OPT_O3_PLATFORMS := unix osx win wiiu ios-arm64 ios9 tvos-arm64 \
                     rpi0 rpi1 rpi2 rpi3 rpi3_64 rpi4 rpi4_64 rpi5 rpi5_64
 # classic_armv7_a7 asks for -Ofast in its own platform block and always has.
 # It never took effect: the shared release branch appended -O2 afterwards and
@@ -622,6 +622,16 @@ else ifeq ($(platform), vita)
 	AR = arm-vita-eabi-ar$(EXE_EXT)
 	STATIC_LINKING = 1
 	FLAGS += -DVITA
+
+# Nintendo Wii U (static library, linked into RetroArch)
+else ifeq ($(platform), wiiu)
+	TARGET := $(TARGET_NAME)_libretro_$(platform).a
+	CC = $(DEVKITPPC)/bin/powerpc-eabi-gcc$(EXE_EXT)
+	CXX = $(DEVKITPPC)/bin/powerpc-eabi-g++$(EXE_EXT)
+	AR = $(DEVKITPPC)/bin/powerpc-eabi-ar$(EXE_EXT)
+	STATIC_LINKING = 1
+	FLAGS += -DGEKKO -DWIIU -DMSB_FIRST
+	FLAGS += -mcpu=750 -meabi -mhard-float -ffunction-sections -fdata-sections
 
 # CTR (3DS)
 else ifeq ($(platform), ctr)
