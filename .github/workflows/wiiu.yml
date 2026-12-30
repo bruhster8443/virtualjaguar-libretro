@@ -32,7 +32,16 @@ jobs:
           make -C "$RUNNER_TEMP/RetroArch" -f Makefile.wiiu -j"$(nproc)" objs/wiiu/retroarch_wiiu.large.rpx
           cp "$RUNNER_TEMP/RetroArch/objs/wiiu/retroarch_wiiu.large.rpx" virtualjaguar_wiiu.rpx
 
+      - name: Package as WUHB
+        run: |
+          "$DEVKITPRO/tools/bin/wuhbtool" virtualjaguar_wiiu.rpx virtualjaguar_wiiu.wuhb \
+            --name="Virtual Jaguar" \
+            --short-name="Virtual Jaguar" \
+            --author="libretro, Virtual Jaguar contributors"
+
       - uses: actions/upload-artifact@v4
         with:
           name: virtualjaguar-wiiu
-          path: virtualjaguar_wiiu.rpx
+          path: |
+            virtualjaguar_wiiu.wuhb
+            virtualjaguar_wiiu.rpx
