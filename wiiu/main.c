@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 #define SCREEN_W     1280
 #define SCREEN_H     720
@@ -346,6 +347,46 @@ static int start_game(const char *name)
    return 1;
 }
 
+/* ---- startup ----------------------------------------------------------- */
+
+/* sd:/virtualjaguar/Logs and /Cache.  Saves stay in the folder itself. */
+static void start_folders_and_log(char *cache, size_t cache_size)
+{
+   char path[1024];
+
+   mkdir(plat_data_dir(), 0777);
+   snprintf(cache, cache_size, "%s/Cache", plat_data_dir());
+   mkdir(cache, 0777);
+   snprintf(path, sizeof(path), "%s/Logs", plat_data_dir());
+   mkdir(path, 0777);
+   log_open(path);
+}
+
+/* The JIT needs the console to run generated code.  A marker file means a
+ * test that crashed is not repeated, so the app still starts next time. */
+static void test_codegen(const char *cache)
+{
+   char marker[1100];
+   FILE *file;
+   int passed;
+
+   snprintf(marker, sizeof(marker), "%s/codetest.running", cache);
+   if ((file = fopen(marker, "r")))
+   {
+      fclose(file);
+      log_line("code test: skipped, the last one did not finish");
+      snprintf(message, sizeof(message), "JIT test crashed last time, skipped");
+      return;
+   }
+   if ((file = fopen(marker, "w")))
+      fclose(file);
+   passed = plat_test_codegen();
+   remove(marker);
+   log_line("code test: %s", passed ? "PASSED" : "FAILED");
+   snprintf(message, sizeof(message), "JIT test %s",
+            passed ? "passed" : "failed");
+}
+
 /* ---- drawing ----------------------------------------------------------- */
 
 static void fill(int x, int y, int w, int h, int grey, int alpha)
@@ -562,6 +603,7 @@ int main(int argc, char **argv)
 {
    SDL_Window *window;
    SDL_AudioSpec want;
+   char cache_dir[1024];
    int running = 1, foreground = 1;
    int frames = 0, i;
    Uint64 frequency, next_frame, fps_start;
@@ -572,7 +614,7 @@ int main(int argc, char **argv)
    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0 || TTF_Init() != 0)
       return 1;
    plat_init();
-   log_open(plat_rom_dir());
+   start_folders_and_log(cache_dir, sizeof(cache_dir));
 
    window = SDL_CreateWindow("Virtual Jaguar", SDL_WINDOWPOS_UNDEFINED,
          SDL_WINDOWPOS_UNDEFINED, SCREEN_W, SCREEN_H, 0);
@@ -597,6 +639,7 @@ int main(int argc, char **argv)
    if (!audio_device)
       log_line("no audio: %s", SDL_GetError());
 
+   test_codegen(cache_dir);
    scan_games();
    log_line("%d games in %s", game_count, plat_rom_dir());
    plat_home_overlay(1);

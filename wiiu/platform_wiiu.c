@@ -1,6 +1,11 @@
 #include "platform.h"
+#include "logger.h"
 
+#include <coreinit/cache.h>
+#include <coreinit/codegen.h>
+#include <coreinit/core.h>
 #include <coreinit/foreground.h>
+#include <coreinit/thread.h>
 #include <coreinit/memory.h>
 #include <padscore/kpad.h>
 #include <padscore/wpad.h>
@@ -140,4 +145,66 @@ TTF_Font *plat_open_font(int size)
    if (!OSGetSharedData(OS_SHAREDDATATYPE_FONT_STANDARD, 0, &data, &length))
       return NULL;
    return TTF_OpenFontRW(SDL_RWFromConstMem(data, (int)length), 1, size);
+}
+
+/* Writes "return value" into the code area, then calls it. */
+static int generate_and_run(uint32_t *code, uint16_t value)
+{
+   int (*function)(void) = (int (*)(void))code;
+
+   if (!OSSwitchSecCodeGenMode(CODEGEN_RW_))
+   {
+      log_line("code test: could not make the area writable");
+      return 0;
+   }
+   code[0] = 0x38600000u | value;   /* li r3, value */
+   code[1] = 0x4E800020u;           /* blr          */
+   DCFlushRange(code, 8);
+   ICInvalidateRange(code, 8);
+   if (!OSSwitchSecCodeGenMode(CODEGEN_R_X))
+   {
+      log_line("code test: could not make the area executable");
+      return 0;
+   }
+   log_line("code test: calling generated code, expecting %d", value);
+   return function() == value;
+}
+
+int plat_test_codegen(void)
+{
+   void *address = NULL;
+   uint32_t size = 0, core, home;
+   Uint64 start;
+   int i, passed;
+
+   OSGetCodegenVirtAddrRange(&address, &size);
+   core = OSGetCodegenCore();
+   home = OSGetCoreId();
+   log_line("code test: area %p, %u bytes, allowed core %u, app on core %u",
+            address, (unsigned)size, (unsigned)core, (unsigned)home);
+   if (!address || size < 8 || core > 2)
+      return 0;
+
+   if (core != home)
+      OSSetThreadAffinity(OSGetCurrentThread(), 1 << core);
+
+   /* Twice with different values, to prove code can be replaced. */
+   passed = generate_and_run((uint32_t *)address, 42) &&
+            generate_and_run((uint32_t *)address, 1234);
+   if (passed)
+   {
+      start = SDL_GetPerformanceCounter();
+      for (i = 0; i < 1000; i++)
+      {
+         OSSwitchSecCodeGenMode(CODEGEN_RW_);
+         OSSwitchSecCodeGenMode(CODEGEN_R_X);
+      }
+      log_line("code test: 1000 write/run switches took %.2f ms",
+               (SDL_GetPerformanceCounter() - start) * 1000.0 /
+               SDL_GetPerformanceFrequency());
+   }
+
+   if (core != home)
+      OSSetThreadAffinity(OSGetCurrentThread(), 1 << home);
+   return passed;
 }
