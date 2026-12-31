@@ -1,0 +1,143 @@
+#include "platform.h"
+
+#include <coreinit/foreground.h>
+#include <coreinit/memory.h>
+#include <padscore/kpad.h>
+#include <padscore/wpad.h>
+#include <sysapp/launch.h>
+#include <vpad/input.h>
+#include <whb/sdcard.h>
+
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#define STICK_DEADZONE 0.5f
+
+static char rom_dir[512];
+static char data_dir[512];
+static uint32_t drc_held;
+static uint32_t pro_held[4];
+
+typedef struct { uint32_t from, to; } map_t;
+
+static uint32_t translate(uint32_t in, const map_t *map, size_t count)
+{
+   uint32_t out = 0;
+   size_t i;
+   for (i = 0; i < count; i++)
+      if (in & map[i].from)
+         out |= map[i].to;
+   return out;
+}
+
+static uint32_t stick(float x, float y)
+{
+   uint32_t out = 0;
+   if (x < -STICK_DEADZONE) out |= PAD_LEFT;
+   if (x >  STICK_DEADZONE) out |= PAD_RIGHT;
+   if (y >  STICK_DEADZONE) out |= PAD_UP;
+   if (y < -STICK_DEADZONE) out |= PAD_DOWN;
+   return out;
+}
+
+void plat_init(void)
+{
+   const char *sd;
+
+   WHBMountSdCard();
+   sd = WHBGetSdCardMountPath();
+   snprintf(rom_dir, sizeof(rom_dir), "%s/roms/jaguar", sd);
+   snprintf(data_dir, sizeof(data_dir), "%s/virtualjaguar", sd);
+   mkdir(data_dir, 0777);
+
+   KPADInit();
+   WPADEnableURCC(TRUE);
+}
+
+void plat_shutdown(void)
+{
+   KPADShutdown();
+   WHBUnmountSdCard();
+}
+
+uint32_t plat_buttons(void)
+{
+   static const map_t drc_map[] = {
+      { VPAD_BUTTON_UP, PAD_UP }, { VPAD_BUTTON_DOWN, PAD_DOWN },
+      { VPAD_BUTTON_LEFT, PAD_LEFT }, { VPAD_BUTTON_RIGHT, PAD_RIGHT },
+      { VPAD_BUTTON_A, PAD_A }, { VPAD_BUTTON_B, PAD_B },
+      { VPAD_BUTTON_X, PAD_X }, { VPAD_BUTTON_Y, PAD_Y },
+      { VPAD_BUTTON_L, PAD_L }, { VPAD_BUTTON_R, PAD_R },
+      { VPAD_BUTTON_ZL, PAD_ZL }, { VPAD_BUTTON_ZR, PAD_ZR },
+      { VPAD_BUTTON_PLUS, PAD_PLUS }, { VPAD_BUTTON_MINUS, PAD_MINUS },
+      { VPAD_BUTTON_STICK_L, PAD_STICKL }, { VPAD_BUTTON_STICK_R, PAD_STICKR },
+      { VPAD_BUTTON_HOME, PAD_HOME }
+   };
+   static const map_t pro_map[] = {
+      { WPAD_PRO_BUTTON_UP, PAD_UP }, { WPAD_PRO_BUTTON_DOWN, PAD_DOWN },
+      { WPAD_PRO_BUTTON_LEFT, PAD_LEFT }, { WPAD_PRO_BUTTON_RIGHT, PAD_RIGHT },
+      { WPAD_PRO_BUTTON_A, PAD_A }, { WPAD_PRO_BUTTON_B, PAD_B },
+      { WPAD_PRO_BUTTON_X, PAD_X }, { WPAD_PRO_BUTTON_Y, PAD_Y },
+      { WPAD_PRO_TRIGGER_L, PAD_L }, { WPAD_PRO_TRIGGER_R, PAD_R },
+      { WPAD_PRO_TRIGGER_ZL, PAD_ZL }, { WPAD_PRO_TRIGGER_ZR, PAD_ZR },
+      { WPAD_PRO_BUTTON_PLUS, PAD_PLUS }, { WPAD_PRO_BUTTON_MINUS, PAD_MINUS },
+      { WPAD_PRO_BUTTON_STICK_L, PAD_STICKL },
+      { WPAD_PRO_BUTTON_STICK_R, PAD_STICKR },
+      { WPAD_PRO_BUTTON_HOME, PAD_HOME }
+   };
+   VPADStatus drc;
+   VPADReadError drc_error = VPAD_READ_SUCCESS;
+   uint32_t out;
+   int chan;
+
+   /* "No samples" means nothing changed, so keep the last state. */
+   if (VPADRead(VPAD_CHAN_0, &drc, 1, &drc_error) > 0 &&
+       drc_error == VPAD_READ_SUCCESS)
+      drc_held = translate(drc.hold, drc_map,
+                           sizeof(drc_map) / sizeof(drc_map[0])) |
+                 stick(drc.leftStick.x, drc.leftStick.y);
+   else if (drc_error == VPAD_READ_INVALID_CONTROLLER)
+      drc_held = 0;
+   out = drc_held;
+
+   for (chan = 0; chan < 4; chan++)
+   {
+      KPADStatus pad;
+      KPADError error = KPAD_ERROR_OK;
+
+      if (KPADReadEx((KPADChan)chan, &pad, 1, &error) > 0 &&
+          error == KPAD_ERROR_OK && pad.extensionType == WPAD_EXT_PRO_CONTROLLER)
+         pro_held[chan] = translate(pad.pro.hold, pro_map,
+                                    sizeof(pro_map) / sizeof(pro_map[0])) |
+                          stick(pad.pro.leftStick.x, pad.pro.leftStick.y);
+      else if (error != KPAD_ERROR_OK && error != KPAD_ERROR_NO_SAMPLES)
+         pro_held[chan] = 0;
+      out |= pro_held[chan];
+   }
+   return out;
+}
+
+void plat_home_overlay(int enabled)
+{
+   OSEnableHomeButtonMenu(enabled ? TRUE : FALSE);
+}
+
+void plat_quit_to_system(void)
+{
+   SYSLaunchMenu();
+}
+
+const char *plat_rom_dir(void)  { return rom_dir; }
+const char *plat_data_dir(void) { return data_dir; }
+
+/* The console's own system font, so none has to be shipped. */
+TTF_Font *plat_open_font(int size)
+{
+   void *data = NULL;
+   uint32_t length = 0;
+
+   if (!OSGetSharedData(OS_SHAREDDATATYPE_FONT_STANDARD, 0, &data, &length))
+      return NULL;
+   return TTF_OpenFontRW(SDL_RWFromConstMem(data, (int)length), 1, size);
+}
