@@ -13,6 +13,9 @@ typedef struct
 
 void log_open(const char *dir);
 void log_close(void);
+/* Lines are kept in memory and written every LOG_FLUSH_MS, so that the SD
+ * card is idle most of the time.  This writes them now. */
+void log_flush(void);
 void log_line(const char *fmt, ...);
 void log_core(enum retro_log_level level, const char *fmt, va_list args);
 

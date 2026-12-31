@@ -34,6 +34,7 @@ uint32_t JaguarReadLong(uint32_t offset, uint32_t who);
 void JaguarWriteByte(uint32_t offset, uint8_t data, uint32_t who);
 void JaguarWriteWord(uint32_t offset, uint16_t data, uint32_t who);
 void JaguarWriteLong(uint32_t offset, uint32_t data, uint32_t who);
+int JaguarCartReadsPlain(void);
 
 bool JaguarInterruptHandlerIsValid(uint32_t i);
 

@@ -25,5 +25,7 @@ const char *plat_data_dir(void);
 TTF_Font   *plat_open_font(int size);
 /* Can the app run code it generates?  1 yes, 0 no.  Details go to the log. */
 int         plat_test_codegen(void);
+/* Lends the core that memory for its JIT, or takes it away. */
+void        plat_jit(int enabled);
 
 #endif

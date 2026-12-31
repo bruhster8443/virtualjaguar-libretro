@@ -40,6 +40,7 @@
 #include "perf_iface.h"
 #include "hotspot.h"
 #include "gdbstub.h"
+#include "risc_jit.h"
 
 // Seems alignment in loads & stores was off...
 #define DSP_CORRECT_ALIGNMENT
@@ -1054,6 +1055,7 @@ uint16_t DSPReadWord(uint32_t offset, uint32_t who/*=UNKNOWN*/)
 				&& !vjs.useJaguarBIOS
 				&& offset >= DSP_SOUND_CMD_BASE && offset < DSP_SOUND_CMD_END)
 		{
+			RISC_JIT_NOTE_WRITE(1, offset, 2);
 			SET16(dsp_ram_8, offset, 0);
 			return 0;
 		}
@@ -1115,6 +1117,7 @@ uint32_t DSPReadLong(uint32_t offset, uint32_t who/*=UNKNOWN*/)
             && !vjs.useJaguarBIOS
             && offset >= DSP_SOUND_CMD_BASE && offset < DSP_SOUND_CMD_END)
       {
+         RISC_JIT_NOTE_WRITE(1, offset, 4);
          SET32(dsp_ram_8, offset, 0);
          return 0;
       }
@@ -1205,6 +1208,7 @@ void DSPWriteByte(uint32_t offset, uint8_t data, uint32_t who/*=UNKNOWN*/)
    if ((offset >= DSP_WORK_RAM_BASE) && (offset < DSP_WORK_RAM_BASE+0x2000))
    {
       offset -= DSP_WORK_RAM_BASE;
+      RISC_JIT_NOTE_WRITE(1, offset, 1);
       dsp_ram_8[offset] = data;
       return;
    }
@@ -1268,6 +1272,7 @@ void DSPWriteWord(uint32_t offset, uint16_t data, uint32_t who/*=UNKNOWN*/)
          }
       }
       offset -= DSP_WORK_RAM_BASE;
+      RISC_JIT_NOTE_WRITE(1, offset, 2);
       dsp_ram_8[offset] = data >> 8;
       dsp_ram_8[offset+1] = data & 0xFF;
       //CC only!
@@ -1319,6 +1324,7 @@ void DSPWriteLong(uint32_t offset, uint32_t data, uint32_t who/*=UNKNOWN*/)
                     offset, data, who, m68k_get_reg(NULL, M68K_REG_PC));
       }
       offset -= DSP_WORK_RAM_BASE;
+      RISC_JIT_NOTE_WRITE(1, offset, 4);
       SET32(dsp_ram_8, offset, data);
       //CC only!
       return;
@@ -1833,9 +1839,46 @@ void DSPSetReg(int n, uint32_t v)
 	dsp_reg[n] = v;
 }
 
+#ifdef VJ_RISC_JIT
+static void dsp_jit_exec_op(uint32_t opcode)
+{
+	dsp_opcode_first_parameter  = (opcode >> 5) & 0x1F;
+	dsp_opcode_second_parameter = opcode & 0x1F;
+	dsp_executeOpcode(opcode >> 10);
+}
+
+static int dsp_jit_idle_loop(uint32_t head, uint32_t jr);
+static uint32_t dsp_jr_taken;		/* defined with the idle-loop probe */
+
+static void dsp_jit_init(void)
+{
+	struct RiscJitCore core;
+	memset(&core, 0, sizeof(core));
+	core.base      = DSP_WORK_RAM_BASE;
+	core.size      = sizeof(dsp_ram_8);
+	core.ram       = dsp_ram_8;
+	core.pc        = &dsp_pc;
+	core.reg       = &dsp_reg;
+	core.alt       = &dsp_alternate_reg;
+	core.flag_z    = &dsp_flag_z;
+	core.flag_n    = &dsp_flag_n;
+	core.flag_c    = &dsp_flag_c;
+	core.acc       = &dsp_acc;
+	core.op_count  = &dsp_exec_opcode_count;
+	core.jr_taken  = &dsp_jr_taken;
+	core.exec_op   = dsp_jit_exec_op;
+	core.idle_loop = dsp_jit_idle_loop;
+	core.cycles    = dsp_opcode_cycles;
+	RiscJitInitCore(RJIT_DSP, &core);
+}
+#endif
+
 void DSPInit(void)
 {
 	dsp_build_branch_condition_table();
+#ifdef VJ_RISC_JIT
+	dsp_jit_init();
+#endif
 	DSPReset();
 }
 
@@ -1913,6 +1956,9 @@ void DSPReset(void)
 	{
 		memset(dsp_ram_8, 0, DSP_RAM_SIZE);
 	}
+#ifdef VJ_RISC_JIT
+	RiscJitFlush(RJIT_DSP);
+#endif
 }
 
 void DSPDone(void)
@@ -3013,6 +3059,21 @@ void DSPExec(int32_t cycles)
 	else
 		DSPExecUntimed(cycles);
 }
+
+#ifdef VJ_RISC_JIT
+/* See RiscJitCore.idle_loop.  A body with an internal branch has no single
+ * instruction count, so it just runs.  The probe keeps its decoded body in
+ * the same place, so one in progress starts over. */
+static int dsp_jit_idle_loop(uint32_t head, uint32_t jr)
+{
+	idleProbeStage = 0;
+	if (head < DSP_WORK_RAM_BASE || jr + 3 > DSP_WORK_RAM_BASE + 0x1FFF)
+		return 0;
+	if (!dsp_idle_decode(head, jr) || idleIntJr >= 0)
+		return 0;
+	return idleBodyCount + 1;
+}
+#endif
 
 #define DSP_UNTIMED_NAME  DSPExecUntimed
 #define DSP_UNTIMED_GDB   0
@@ -5398,6 +5459,9 @@ size_t DSPStateLoad(const uint8_t *buf)
    uint8_t active_bank;
 
    STATE_LOAD_BUF(buf, dsp_ram_8, sizeof(dsp_ram_8));
+#ifdef VJ_RISC_JIT
+   RiscJitFlush(RJIT_DSP);
+#endif
    STATE_LOAD_VAR(buf, dsp_pc);
    STATE_LOAD_VAR(buf, dsp_acc);
    STATE_LOAD_VAR(buf, dsp_remain);

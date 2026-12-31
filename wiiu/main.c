@@ -38,6 +38,8 @@ static double core_fps = 60.0, measured_fps;
 static char message[256];
 static char save_path[1024];
 static void *rom_data;
+static void *saved_copy;      /* what the save file holds */
+static int jit_available;
 
 /* ---- libretro callbacks ------------------------------------------------ */
 
@@ -242,14 +244,20 @@ static void write_save(void)
    size = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
    if (!data || !size)
       return;
+   /* Leave the SD card alone unless the game really saved something. */
+   if (saved_copy && !memcmp(saved_copy, data, size))
+      return;
    file = fopen(save_path, "wb");
    if (!file)
    {
       log_line("could not write %s", save_path);
       return;
    }
-   fwrite(data, 1, size, file);
+   if (fwrite(data, 1, size, file) != size)
+      log_line("short write to %s", save_path);
    fclose(file);
+   if (saved_copy)
+      memcpy(saved_copy, data, size);
    log_line("saved %u bytes to %s", (unsigned)size, save_path);
 }
 
@@ -259,11 +267,16 @@ static void read_save(void)
    size_t size = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
    FILE *file;
 
-   if (!data || !size || !(file = fopen(save_path, "rb")))
+   if (!data || !size)
       return;
-   if (fread(data, 1, size, file) != size)
-      log_line("short save file %s", save_path);
-   fclose(file);
+   if ((file = fopen(save_path, "rb")))
+   {
+      if (fread(data, 1, size, file) != size)
+         log_line("short save file %s", save_path);
+      fclose(file);
+   }
+   if ((saved_copy = malloc(size)))
+      memcpy(saved_copy, data, size);
 }
 
 static void stop_game(void)
@@ -275,8 +288,11 @@ static void stop_game(void)
    retro_unload_game();
    retro_deinit();
    core_loaded = 0;
+   free(saved_copy);
+   saved_copy = NULL;
    free(rom_data);
    rom_data = NULL;
+   log_flush();
    if (audio_device)
    {
       SDL_PauseAudioDevice(audio_device, 1);
@@ -328,6 +344,11 @@ static int start_game(const char *name)
    retro_set_audio_sample_batch(audio_batch);
    retro_set_input_poll(input_poll);
    retro_set_input_state(input_state);
+   /* Holding ZL while picking a game runs it without the JIT, to compare. */
+   plat_jit(jit_available && !(buttons & PAD_ZL));
+   log_line("jit: %s", !jit_available ? "not available"
+            : (buttons & PAD_ZL) ? "off, ZL was held" : "on");
+   log_flush();
    retro_init();
    if (!retro_load_game(&info))
    {
@@ -362,29 +383,37 @@ static void start_folders_and_log(char *cache, size_t cache_size)
    log_open(path);
 }
 
-/* The JIT needs the console to run generated code.  A marker file means a
- * test that crashed is not repeated, so the app still starts next time. */
+/* The JIT needs the console to run generated code.  The test runs once; its
+ * result is kept.  A marker left behind means it crashed: no JIT then. */
 static void test_codegen(const char *cache)
 {
-   char marker[1100];
+   char running[1100], passed[1100];
    FILE *file;
-   int passed;
 
-   snprintf(marker, sizeof(marker), "%s/codetest.running", cache);
-   if ((file = fopen(marker, "r")))
+   snprintf(running, sizeof(running), "%s/codetest.running", cache);
+   snprintf(passed, sizeof(passed), "%s/codetest.passed", cache);
+   if ((file = fopen(passed, "r")))
+   {
+      fclose(file);
+      jit_available = 1;
+      return;
+   }
+   if ((file = fopen(running, "r")))
    {
       fclose(file);
       log_line("code test: skipped, the last one did not finish");
-      snprintf(message, sizeof(message), "JIT test crashed last time, skipped");
+      snprintf(message, sizeof(message), "JIT off: its test crashed last time");
       return;
    }
-   if ((file = fopen(marker, "w")))
+   if ((file = fopen(running, "w")))
       fclose(file);
-   passed = plat_test_codegen();
-   remove(marker);
-   log_line("code test: %s", passed ? "PASSED" : "FAILED");
-   snprintf(message, sizeof(message), "JIT test %s",
-            passed ? "passed" : "failed");
+   jit_available = plat_test_codegen();
+   remove(running);
+   log_line("code test: %s", jit_available ? "PASSED" : "FAILED");
+   if (jit_available && (file = fopen(passed, "w")))
+      fclose(file);
+   if (!jit_available)
+      snprintf(message, sizeof(message), "JIT off: its test failed");
 }
 
 /* ---- drawing ----------------------------------------------------------- */
@@ -661,6 +690,7 @@ int main(int argc, char **argv)
          {
             log_line("left the foreground");
             write_save();
+            log_flush();
             foreground = 0;
          }
          else if (event.type == SDL_APP_DIDENTERFOREGROUND)
@@ -692,6 +722,7 @@ int main(int argc, char **argv)
          pause_choice = 0;
          log_line("paused with HOME");
          write_save();
+         log_flush();
          if (audio_device)
             SDL_PauseAudioDevice(audio_device, 1);
       }
@@ -757,8 +788,8 @@ int main(int argc, char **argv)
       TTF_CloseFont(font);
    SDL_DestroyRenderer(renderer);
    SDL_DestroyWindow(window);
-   plat_shutdown();
    log_close();
+   plat_shutdown();              /* last: it lets go of the SD card */
    TTF_Quit();
    SDL_Quit();
    return 0;

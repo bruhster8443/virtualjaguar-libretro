@@ -1,15 +1,19 @@
 /* One log file per launch: events, the core's messages, and once a second a
  * summary of where the frame time went. */
 #include "logger.h"
+#include "risc_jit.h"
 
 #include <stdio.h>
 #include <string.h>
 
 #define MAX_COUNTERS        16
 #define CORE_LINES_PER_SEC  50
+#define LOG_FLUSH_MS        15000
+#define LOG_BUFFER          (128 * 1024)
 
 static FILE *file;
-static Uint32 started;
+static Uint32 started, flushed;
+static char buffer[LOG_BUFFER];
 
 static struct retro_perf_counter *counters[MAX_COUNTERS];
 static retro_perf_tick_t last_total[MAX_COUNTERS], last_calls[MAX_COUNTERS];
@@ -21,6 +25,7 @@ static unsigned frames, late_frames, duplicates, video_w, video_h;
 static Uint64 sum_run, sum_draw, sum_present, max_run, min_run;
 static Uint32 queue_min, queue_max;
 static unsigned underruns, drops, core_lines, core_skipped;
+static struct RiscJitStats last_jit[2];
 
 static double ms(Uint64 ticks)
 {
@@ -37,7 +42,15 @@ void log_line(const char *fmt, ...)
    vfprintf(file, fmt, args);
    va_end(args);
    fputc('\n', file);
-   fflush(file);
+   if (SDL_GetTicks() - flushed >= LOG_FLUSH_MS)
+      log_flush();
+}
+
+void log_flush(void)
+{
+   if (file)
+      fflush(file);
+   flushed = SDL_GetTicks();
 }
 
 void log_core(enum retro_log_level level, const char *fmt, va_list args)
@@ -58,8 +71,8 @@ void log_core(enum retro_log_level level, const char *fmt, va_list args)
    vfprintf(file, fmt, args);
    if (!len || fmt[len - 1] != '\n')
       fputc('\n', file);
-   if (level >= RETRO_LOG_WARN)
-      fflush(file);
+   if (level >= RETRO_LOG_ERROR)
+      log_flush();
 }
 
 void log_open(const char *dir)
@@ -72,6 +85,8 @@ void log_open(const char *dir)
    remove(previous);
    rename(path, previous);
    file = fopen(path, "w");
+   if (file)
+      setvbuf(file, buffer, _IOFBF, sizeof(buffer));
    started = SDL_GetTicks();
    frequency = SDL_GetPerformanceFrequency();
    log_line("Virtual Jaguar for Wii U, built %s %s", __DATE__, __TIME__);
@@ -165,6 +180,8 @@ void log_game_start(double target_fps)
 {
    target = target_fps;
    video_w = video_h = 0;
+   RiscJitGetStats(0, &last_jit[0]);
+   RiscJitGetStats(1, &last_jit[1]);
    log_line("game running, target %.2f FPS, %d chip timers", target,
             counter_count);
    reset_window();
@@ -222,6 +239,26 @@ static void report(Uint64 now)
    log_line("chips:%s", chips);
    log_line("audio: queued %u..%u bytes, ran dry %u times, dropped %u blocks",
             queue_min == (Uint32)-1 ? 0 : queue_min, queue_max, underruns, drops);
+   for (i = 0; i < 2; i++)
+   {
+      struct RiscJitStats now_jit;
+      double total;
+
+      RiscJitGetStats(i, &now_jit);
+      total = (double)(now_jit.cycles_total - last_jit[i].cycles_total);
+      if (total > 0)
+         log_line("jit %s: native %.1f%% | new blocks %u, reused %u, dropped %u, "
+                  "flushes %u | code %u KB | per frame: interpreted %u, "
+                  "slice ends %u", i ? "dsp" : "gpu",
+                  100.0 * (now_jit.cycles_jit - last_jit[i].cycles_jit) / total,
+                  now_jit.blocks - last_jit[i].blocks,
+                  now_jit.relinks - last_jit[i].relinks,
+                  now_jit.invalidated - last_jit[i].invalidated,
+                  now_jit.flushes, now_jit.code_bytes / 1024,
+                  (now_jit.exit_bail - last_jit[i].exit_bail) / frames,
+                  (now_jit.exit_budget - last_jit[i].exit_budget) / frames);
+      last_jit[i] = now_jit;
+   }
    if (core_skipped)
       log_line("%u core messages left out this second", core_skipped);
 }

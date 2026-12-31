@@ -1,5 +1,6 @@
 #include "platform.h"
 #include "logger.h"
+#include "risc_jit.h"
 
 #include <coreinit/cache.h>
 #include <coreinit/codegen.h>
@@ -167,6 +168,7 @@ static int generate_and_run(uint32_t *code, uint16_t value)
       return 0;
    }
    log_line("code test: calling generated code, expecting %d", value);
+   log_flush();
    return function() == value;
 }
 
@@ -207,4 +209,31 @@ int plat_test_codegen(void)
    if (core != home)
       OSSetThreadAffinity(OSGetCurrentThread(), 1 << home);
    return passed;
+}
+
+static int write_code(void *dst, const void *src, uint32_t size)
+{
+   if (!OSSwitchSecCodeGenMode(CODEGEN_RW_))
+      return 0;
+   memcpy(dst, src, size);
+   DCFlushRange(dst, size);
+   ICInvalidateRange(dst, size);
+   return OSSwitchSecCodeGenMode(CODEGEN_R_X) ? 1 : 0;
+}
+
+void plat_jit(int enabled)
+{
+   void *address = NULL;
+   uint32_t size = 0, core = OSGetCodegenCore();
+
+   OSGetCodegenVirtAddrRange(&address, &size);
+   if (!enabled || !address || core > 2)
+   {
+      RiscJitSetMemory(NULL, 0, NULL);
+      return;
+   }
+   /* Only this core may switch the area, so the emulator stays on it. */
+   if (OSGetCoreId() != core)
+      OSSetThreadAffinity(OSGetCurrentThread(), 1 << core);
+   RiscJitSetMemory(address, size, write_code);
 }

@@ -1514,6 +1514,12 @@ uint32_t JaguarReadLong(uint32_t offset, uint32_t who)
 }
 
 
+/* Cartridge reads come straight from jaguarMainROM (risc_jit_ppc.c). */
+int JaguarCartReadsPlain(void)
+{
+   return !JGD_BANKING();
+}
+
 void JaguarWriteLong(uint32_t offset, uint32_t data, uint32_t who)
 {
    uint32_t addr = offset & 0xFFFFFF;

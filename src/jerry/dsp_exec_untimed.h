@@ -52,6 +52,9 @@ static DSP_NOINLINE void DSP_UNTIMED_NAME(int32_t cycles)
 	 * dsp_div_store_fixups), armed for exactly the next instruction. */
 	uint32_t *divArmed = NULL;
 	uint32_t divOld = 0, divPc = 0;
+#if defined(VJ_RISC_JIT) && !DSP_UNTIMED_HAZ && !DSP_UNTIMED_GDB
+	int jitOn, jitHold = 0, jitIdle;
+#endif
 
 #ifdef DSP_SINGLE_STEPPING
 	if (dsp_control & 0x18)
@@ -160,6 +163,11 @@ static DSP_NOINLINE void DSP_UNTIMED_NAME(int32_t cycles)
 	/* An armed late write-back runs one instruction past the budget so a
 	 * load/overwrite pair never straddles a slice (see dsp_ldx_slot);
 	 * likewise a divide/indexed-store pair (see dsp_div_store_fixups). */
+#if defined(VJ_RISC_JIT) && !DSP_UNTIMED_HAZ && !DSP_UNTIMED_GDB
+	jitOn   = RiscJitUsable(RJIT_DSP);
+	jitIdle = idleSkipActive;
+	RiscJitCount(RJIT_DSP, cycles);
+#endif
 	while ((cycles > 0 || ldxArmed || divArmed || hzDivArmed) && DSP_RUNNING)
 	{
       uint16_t opcode;
@@ -222,6 +230,32 @@ static DSP_NOINLINE void DSP_UNTIMED_NAME(int32_t cycles)
 			cycles = 0;
 			break;
 		}
+
+#if defined(VJ_RISC_JIT) && !DSP_UNTIMED_HAZ && !DSP_UNTIMED_GDB
+		/* Native code, up to something only this loop can run. */
+		if (jitHold)
+			jitHold = 0;
+		else if (jitOn && cycles > 0 && !ldxArmed && !divArmed
+		         && !dspFlagsRetireDelay)
+		{
+			int      why;
+			uint32_t jrPc = 0;
+
+			cycles = RiscJitRun(RJIT_DSP, cycles, jitIdle, &why, &jrPc);
+			if (why == RJIT_IDLE)
+			{
+				uint32_t head = dsp_pc;
+				cycles = DSPIdleLoopProbe(cycles, head, jrPc);
+				if (dsp_idle_memo_hit(head, jrPc))
+					jitIdle = 0;
+			}
+			else if (why == RJIT_BUDGET)
+				jitOn = 0;
+			else
+				jitHold = 1;
+			continue;
+		}
+#endif
 
 		pcThis = dsp_pc;
 

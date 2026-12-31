@@ -45,6 +45,7 @@
 #include "../core/hotspot.h"
 #include "perf_iface.h"
 #include "gdbstub.h"
+#include "risc_jit.h"
 
 
 // Seems alignment in loads & stores was off...
@@ -1432,6 +1433,7 @@ void GPUWriteByte(uint32_t offset, uint8_t data, uint32_t who/*=UNKNOWN*/)
 {
    if ((offset >= GPU_WORK_RAM_BASE) && (offset <= GPU_WORK_RAM_BASE + 0x0FFF))
    {
+      RISC_JIT_NOTE_WRITE(0, offset & 0xFFF, 1);
       gpu_ram_8[offset & 0xFFF] = data;
 
       return;
@@ -1461,6 +1463,7 @@ void GPUWriteWord(uint32_t offset, uint16_t data, uint32_t who/*=UNKNOWN*/)
 {
    if ((offset >= GPU_WORK_RAM_BASE) && (offset <= GPU_WORK_RAM_BASE + 0x0FFE))
    {
+      RISC_JIT_NOTE_WRITE(0, offset & 0xFFF, 2);
       gpu_ram_8[offset & 0xFFF] = (data>>8) & 0xFF;
       gpu_ram_8[(offset+1) & 0xFFF] = data & 0xFF;//*/
 
@@ -1507,6 +1510,7 @@ void GPUWriteLong(uint32_t offset, uint32_t data, uint32_t who/*=UNKNOWN*/)
    if ((offset >= GPU_WORK_RAM_BASE) && (offset <= GPU_WORK_RAM_BASE + 0x0FFC))
    {
       offset &= 0xFFF;
+      RISC_JIT_NOTE_WRITE(0, offset, 4);
       SET32(gpu_ram_8, offset, data);
       return;
    }
@@ -2327,10 +2331,47 @@ void GPUSetIRQLine(int irqline, int state)
    }
 }
 
+#ifdef VJ_RISC_JIT
+static int gpu_idle_decode(uint32_t head, uint32_t jrAddr);
+static int gpu_jit_idle_loop(uint32_t head, uint32_t jr);
+
+static void gpu_jit_exec_op(uint32_t opcode)
+{
+   gpu_opcode_first_parameter  = (opcode >> 5) & 0x1F;
+   gpu_opcode_second_parameter = opcode & 0x1F;
+   executeOpcode(opcode >> 10);
+}
+
+static void gpu_jit_init(void)
+{
+   struct RiscJitCore core;
+   memset(&core, 0, sizeof(core));
+   core.base      = GPU_WORK_RAM_BASE;
+   core.size      = sizeof(gpu_ram_8);
+   core.ram       = gpu_ram_8;
+   core.pc        = &gpu_pc;
+   core.reg       = &gpu_reg;
+   core.alt       = &gpu_alternate_reg;
+   core.flag_z    = &gpu_flag_z;
+   core.flag_n    = &gpu_flag_n;
+   core.flag_c    = &gpu_flag_c;
+   core.acc       = &gpu_acc;
+   core.hidata    = &gpu_hidata;
+   core.op_count  = &gpu_exec_opcode_count;
+   core.exec_op   = gpu_jit_exec_op;
+   core.idle_loop = gpu_jit_idle_loop;
+   core.cycles    = gpu_opcode_cycles;
+   RiscJitInitCore(RJIT_GPU, &core);
+}
+#endif
+
 void GPUInit(void)
 {
    build_branch_condition_table();
 
+#ifdef VJ_RISC_JIT
+   gpu_jit_init();
+#endif
    GPUReset();
 }
 
@@ -2435,6 +2476,9 @@ void GPUReset(void)
    // Contents of local RAM are quasi-stable; we simulate this by randomizing RAM contents
    for(i=0; i<4096; i+=4)
       *((uint32_t *)(&gpu_ram_8[i])) = JaguarRand();
+#ifdef VJ_RISC_JIT
+   RiscJitFlush(RJIT_GPU);
+#endif
 }
 
 uint32_t GPUReadPC(void)
@@ -3481,6 +3525,18 @@ static uint32_t GPUTraceMoveiImm(uint32_t pc)
 
 // Main GPU execution core
 
+#ifdef VJ_RISC_JIT
+/* See RiscJitCore.idle_loop.  The probe keeps its decoded body in the same
+ * place, so one in progress starts over. */
+static int gpu_jit_idle_loop(uint32_t head, uint32_t jr)
+{
+   idleProbeStage = 0;
+   if (head < GPU_WORK_RAM_BASE || jr + 3 > GPU_WORK_RAM_BASE + 0xFFF)
+      return 0;
+   return gpu_idle_decode(head, jr) ? idleBodyCount : 0;
+}
+#endif
+
 void GPUExec(int32_t cycles)
 {
    /* Slice-invariant settings, cached in locals for the exec loop (issue
@@ -3512,6 +3568,9 @@ void GPUExec(int32_t cycles)
    /* Instruction trace (instr_trace.h), cached like gdbArmedSlice: it
     * only changes at frame boundaries. */
    int      traceSlice;
+#ifdef VJ_RISC_JIT
+   int      jitOn, jitHold = 0, jitIdle;
+#endif
 
    if (!GPU_RUNNING)
       return;
@@ -3617,6 +3676,11 @@ void GPUExec(int32_t cycles)
     * load/overwrite pair never straddles a slice (see gpu_ldx_slot); so
     * does a strict divide/move pair (#1309, see gpuHzPrevSlot), which
     * keeps that fix-up out of every savestate. */
+#ifdef VJ_RISC_JIT
+   jitOn   = !gdbArmedSlice && RiscJitUsable(RJIT_GPU);
+   jitIdle = idleSkipActive;
+   RiscJitCount(RJIT_GPU, cycles);
+#endif
    while ((cycles > 0 || ldxArmed || hzDivArmed) && GPU_RUNNING)
    {
       uint16_t opcode;
@@ -3624,6 +3688,30 @@ void GPUExec(int32_t cycles)
       uint32_t pcThis;
 #ifdef VJ_TRACE
       int32_t  busyCyc0 = cycles;
+#endif
+#ifdef VJ_RISC_JIT
+      /* Native code, up to something only this loop can run. */
+      if (jitHold)
+         jitHold = 0;
+      else if (jitOn && cycles > 0 && !ldxArmed && !gpuFlagsRetireDelay)
+      {
+         int      why;
+         uint32_t jrPc = 0;
+
+         cycles = RiscJitRun(RJIT_GPU, cycles, jitIdle, &why, &jrPc);
+         if (why == RJIT_IDLE)
+         {
+            uint32_t head = gpu_pc;
+            cycles = GPUIdleLoopProbe(cycles, head, jrPc);
+            if (gpu_idle_memo_hit(head, jrPc))
+               jitIdle = 0;
+         }
+         else if (why == RJIT_BUDGET)
+            jitOn = 0;
+         else
+            jitHold = 1;
+         continue;
+      }
 #endif
       gpuExecSliceRemaining = cycles;
 #ifdef VJ_TRACE
@@ -5015,6 +5103,9 @@ size_t GPUStateLoad(const uint8_t *buf)
    uint8_t active_bank;
 
    STATE_LOAD_BUF(buf, gpu_ram_8, sizeof(gpu_ram_8));
+#ifdef VJ_RISC_JIT
+   RiscJitFlush(RJIT_GPU);
+#endif
    STATE_LOAD_VAR(buf, gpu_pc);
    STATE_LOAD_VAR(buf, gpu_acc);
    STATE_LOAD_VAR(buf, gpu_remain);

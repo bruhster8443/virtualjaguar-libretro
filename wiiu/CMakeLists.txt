@@ -41,7 +41,7 @@ add_custom_target(core_lib DEPENDS ${CORE_LIB})
 add_executable(virtualjaguar_wiiu main.c logger.c platform_wiiu.c ${COMMON_SOURCES})
 add_dependencies(virtualjaguar_wiiu core_lib)
 target_include_directories(virtualjaguar_wiiu PRIVATE
-  ${COMM}/include ${SDL_INCLUDE_DIRS})
+  ${COMM}/include ${ROOT}/src/core ${SDL_INCLUDE_DIRS})
 target_compile_options(virtualjaguar_wiiu PRIVATE -O2 -Wall ${SDL_CFLAGS_OTHER})
 target_link_libraries(virtualjaguar_wiiu
   ${CORE_LIB} ${SDL_STATIC_LDFLAGS} m)
