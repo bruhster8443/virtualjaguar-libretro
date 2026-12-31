@@ -8,7 +8,10 @@
 
 #define MAX_COUNTERS        16
 #define CORE_LINES_PER_SEC  50
-#define LOG_FLUSH_MS        15000
+#define LOG_FLUSH_MS        30000
+/* Reading the clock twice per chip call costs time of its own, so the chips
+ * are timed in one frame out of this many. */
+#define SAMPLE_EVERY        8
 #define LOG_BUFFER          (128 * 1024)
 
 static FILE *file;
@@ -25,6 +28,8 @@ static unsigned frames, late_frames, duplicates, video_w, video_h;
 static Uint64 sum_run, sum_draw, sum_present, max_run, min_run;
 static Uint32 queue_min, queue_max;
 static unsigned underruns, drops, core_lines, core_skipped;
+static unsigned frame_number, sampled;
+static int sampling;
 static struct RiscJitStats last_jit[2];
 
 static double ms(Uint64 ticks)
@@ -92,9 +97,25 @@ void log_open(const char *dir)
    log_line("Virtual Jaguar for Wii U, built %s %s", __DATE__, __TIME__);
    log_line("Once a second in game: speed, frame times (ms per frame), then "
             "each chip's time (ms per frame, calls per frame).");
+   log_line("Chips are timed in one frame of %d.", SAMPLE_EVERY);
    log_line("Chip timers overlap: 68k includes gpu_sync and dsp_sync; gpu and "
             "dsp include their sync part; op includes GPU work it starts. "
             "Do not add them up.");
+}
+
+void log_crash(const char *dir, const char *text)
+{
+   char path[1024];
+   FILE *report;
+
+   snprintf(path, sizeof(path), "%s/Logs/crash.txt", dir);
+   if ((report = fopen(path, "w")))
+   {
+      fputs(text, report);
+      fclose(report);
+   }
+   log_line("CRASHED: %s", text);
+   log_close();
 }
 
 void log_close(void)
@@ -131,12 +152,16 @@ static void perf_register(struct retro_perf_counter *counter)
 
 static void perf_start(struct retro_perf_counter *counter)
 {
+   if (!sampling)
+      return;
    counter->call_cnt++;
    counter->start = SDL_GetPerformanceCounter();
 }
 
 static void perf_stop(struct retro_perf_counter *counter)
 {
+   if (!sampling)
+      return;
    counter->total += SDL_GetPerformanceCounter() - counter->start;
 }
 
@@ -163,7 +188,7 @@ static void reset_window(void)
    int i;
 
    window_start = SDL_GetPerformanceCounter();
-   frames = late_frames = duplicates = underruns = drops = 0;
+   frames = late_frames = duplicates = underruns = drops = sampled = 0;
    sum_run = sum_draw = sum_present = max_run = 0;
    min_run = (Uint64)-1;
    queue_min = (Uint32)-1;
@@ -227,14 +252,14 @@ static void report(Uint64 now)
             ms(max_run), ms(sum_draw) / frames, ms(sum_present) / frames,
             late_frames, frames, duplicates);
    chips[0] = '\0';
-   for (i = 0; i < counter_count && used < sizeof(chips) - 80; i++)
+   for (i = 0; sampled && i < counter_count && used < sizeof(chips) - 80; i++)
    {
       const char *name = counters[i]->ident;
       if (!strncmp(name, "vj_", 3))
          name += 3;
       used += snprintf(chips + used, sizeof(chips) - used, " %s %.2f (%.0f)",
-            name, ms(counters[i]->total - last_total[i]) / frames,
-            (double)(counters[i]->call_cnt - last_calls[i]) / frames);
+            name, ms(counters[i]->total - last_total[i]) / sampled,
+            (double)(counters[i]->call_cnt - last_calls[i]) / sampled);
    }
    log_line("chips:%s", chips);
    log_line("audio: queued %u..%u bytes, ran dry %u times, dropped %u blocks",
@@ -257,6 +282,38 @@ static void report(Uint64 now)
                   now_jit.flushes, now_jit.code_bytes / 1024,
                   (now_jit.exit_bail - last_jit[i].exit_bail) / frames,
                   (now_jit.exit_budget - last_jit[i].exit_budget) / frames);
+      if (total > 0)
+      {
+         /* The three instructions handed to the interpreter most. */
+         char top[160];
+         size_t length = 0;
+         int rank;
+
+         top[0] = '\0';
+         for (rank = 0; rank < 3; rank++)
+         {
+            uint32_t most = 0;
+            int op, best = -1;
+            for (op = 0; op < 64; op++)
+            {
+               uint32_t n = now_jit.bail_op[op] - last_jit[i].bail_op[op];
+               if (n > most)
+               {
+                  most = n;
+                  best = op;
+               }
+            }
+            if (best < 0)
+               break;
+            length += snprintf(top + length, sizeof(top) - length,
+                  " op%d %.0f/frame at $%06X", best, (double)most / frames,
+                  (unsigned)now_jit.bail_addr[best] & 0xFFFFFF);
+            now_jit.bail_op[best] = last_jit[i].bail_op[best];
+         }
+         if (top[0])
+            log_line("jit %s interpreted:%s", i ? "dsp" : "gpu", top);
+         RiscJitGetStats(i, &now_jit);
+      }
       last_jit[i] = now_jit;
    }
    if (core_skipped)
@@ -268,6 +325,8 @@ void log_frame(const log_frame_t *frame)
    Uint64 now = SDL_GetPerformanceCounter();
 
    frames++;
+   sampled += sampling;
+   sampling = ++frame_number % SAMPLE_EVERY == 0;
    sum_run += frame->run;
    sum_draw += frame->draw;
    sum_present += frame->present;

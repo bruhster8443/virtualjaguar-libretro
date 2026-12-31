@@ -71,11 +71,11 @@ static bool environment(unsigned cmd, void *data)
       case RETRO_ENVIRONMENT_GET_VARIABLE:
       {
          struct retro_variable *var = (struct retro_variable *)data;
-         /* The core's watchdog reports hangs and a regular state heartbeat.
-          * Every other option stays at its default. */
+         /* The core's watchdog reads the whole picture every frame.  Every
+          * other option stays at its default. */
          if (strcmp(var->key, "virtualjaguar_crash_detect"))
             return false;
-         var->value = "verbose";
+         var->value = "disabled";
          return true;
       }
       default:
@@ -235,8 +235,9 @@ static void scan_games(void)
 static void write_save(void)
 {
    void *data;
-   size_t size;
+   size_t size, written;
    FILE *file;
+   char fresh[1100];
 
    if (!core_loaded)
       return;
@@ -247,15 +248,28 @@ static void write_save(void)
    /* Leave the SD card alone unless the game really saved something. */
    if (saved_copy && !memcmp(saved_copy, data, size))
       return;
-   file = fopen(save_path, "wb");
+   /* Write a new file and only then replace the old one, so that losing
+    * power part-way never costs the player their save. */
+   snprintf(fresh, sizeof(fresh), "%s.new", save_path);
+   file = fopen(fresh, "wb");
    if (!file)
    {
-      log_line("could not write %s", save_path);
+      log_line("could not write %s", fresh);
       return;
    }
-   if (fwrite(data, 1, size, file) != size)
-      log_line("short write to %s", save_path);
-   fclose(file);
+   written = fwrite(data, 1, size, file);
+   if (fclose(file) != 0 || written != size)
+   {
+      log_line("could not finish %s", fresh);
+      remove(fresh);
+      return;
+   }
+   remove(save_path);
+   if (rename(fresh, save_path) != 0)
+   {
+      log_line("could not rename %s", fresh);
+      return;
+   }
    if (saved_copy)
       memcpy(saved_copy, data, size);
    log_line("saved %u bytes to %s", (unsigned)size, save_path);
@@ -269,7 +283,14 @@ static void read_save(void)
 
    if (!data || !size)
       return;
-   if ((file = fopen(save_path, "rb")))
+   file = fopen(save_path, "rb");
+   if (!file)                    /* power lost between the last two steps? */
+   {
+      char fresh[1100];
+      snprintf(fresh, sizeof(fresh), "%s.new", save_path);
+      file = fopen(fresh, "rb");
+   }
+   if (file)
    {
       if (fread(data, 1, size, file) != size)
          log_line("short save file %s", save_path);
@@ -626,6 +647,30 @@ static void update_pause(uint32_t pressed)
    }
 }
 
+/* ---- crashes ----------------------------------------------------------- */
+
+/* Nothing about the emulator can be trusted now.  Keep the report, let go of
+ * the SD card and go back to the Wii U Menu instead of freezing. */
+static void crash_landing(const char *what)
+{
+   SDL_Event event;
+
+   log_crash(plat_data_dir(), what);
+   plat_home_overlay(1);
+   plat_quit_to_system();
+   for (;;)
+   {
+      while (SDL_PollEvent(&event))
+         if (event.type == SDL_QUIT)
+         {
+            plat_shutdown();
+            SDL_Quit();
+            _Exit(0);
+         }
+      SDL_Delay(16);
+   }
+}
+
 /* ---- main -------------------------------------------------------------- */
 
 int main(int argc, char **argv)
@@ -668,6 +713,7 @@ int main(int argc, char **argv)
    if (!audio_device)
       log_line("no audio: %s", SDL_GetError());
 
+   plat_catch_crashes(crash_landing);
    test_codegen(cache_dir);
    scan_games();
    log_line("%d games in %s", game_count, plat_rom_dir());

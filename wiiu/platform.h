@@ -27,5 +27,7 @@ TTF_Font   *plat_open_font(int size);
 int         plat_test_codegen(void);
 /* Lends the core that memory for its JIT, or takes it away. */
 void        plat_jit(int enabled);
+/* Calls `landing` on this thread, with a description, if it ever crashes. */
+void        plat_catch_crashes(void (*landing)(const char *what));
 
 #endif

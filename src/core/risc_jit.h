@@ -39,7 +39,9 @@ struct RiscJitStats
    uint64_t cycles_jit;    /* RISC cycles run as native code */
    uint64_t cycles_total;  /* RISC cycles run at all */
    uint32_t exit_bail;     /* instructions handed to the interpreter */
-   uint32_t exit_budget;   /* slices finished by the interpreter */
+   uint32_t bail_op[64];   /* those by opcode; a branch counts its slot's */
+   uint32_t bail_addr[64]; /* last address register of each */
+   uint32_t exit_budget;   /* slices the interpreter had to finish */
 };
 /* cpu: 0 GPU, 1 DSP */
 void RiscJitGetStats(int cpu, struct RiscJitStats *out);

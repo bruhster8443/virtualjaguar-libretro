@@ -19,7 +19,9 @@
 #include <string.h>
 #include "bus_arbiter.h"
 #include "bus_trace.h"
+#include "crash_detect.h"
 #include "gpu.h"
+#include "hotspot.h"
 #include "jaguar.h"
 #include "m68000/m68kinterface.h"
 #include "shadowfb.h"
@@ -791,6 +793,143 @@ static bool op_skip_bitmaps = false;
 uint32_t opAdvLines = 0;
 uint32_t opAdvObjects = 0;
 
+#ifndef OP_NO_FAST
+/* ---- fast bitmap loops --------------------------------------------------
+ *
+ * The loops in OPProcessFixedBitmap and OPProcessScaledBitmap ask, for every
+ * pixel, what is the same for the whole line.  These answer it once.  They
+ * take opaque and transparent 1-16 bpp objects whose data is all in main RAM
+ * or plain cartridge ROM; anything else (RMW, shadow buffers, 24 bpp, data or
+ * pixels out of range) stays with the general loops. */
+#if defined(__GNUC__)
+#define OP_FAST static __inline__ __attribute__((always_inline))
+#else
+#define OP_FAST static INLINE
+#endif
+
+static bool op_fast_allowed(uint8_t depth, bool rmw)
+{
+   return depth <= 4 && !rmw && !OP_BOOT_VIDEO_ACTIVE
+       && !shadowFBActive && !shadowHiresActive
+       && !BUSOBS_ON() && !crashDetectPollWatch && !hotspotActive;
+}
+
+/* Host address of `phrases` phrases, `step` bytes apart, or NULL. */
+static const uint8_t *op_fast_source(uint32_t data, uint32_t phrases,
+      uint32_t step)
+{
+   uint32_t last = data + phrases * step + 8;
+   if (phrases > 1024)
+      return NULL;
+   if (last <= 0x200000)
+      return jaguarMainRAM + data;
+   if (data >= 0x800000 && last <= 0xDFFF00 && JaguarCartReadsPlain())
+      return jaguarMainROM + (data - 0x800000);
+   return NULL;
+}
+
+/* Pixel n of the phrase at p. */
+OP_FAST uint32_t op_fast_pixel(const uint8_t *p, uint32_t n, int depth)
+{
+   switch (depth)
+   {
+      case 0:  return (p[n >> 3] >> (7 - (n & 7))) & 1;
+      case 1:  return (p[n >> 2] >> (6 - ((n & 3) << 1))) & 3;
+      case 2:  return (n & 1) ? (p[n >> 1] & 15) : (p[n >> 1] >> 4);
+      case 3:  return p[n];
+      default: return ((const uint16_t *)p)[n];
+   }
+}
+
+OP_FAST void op_fast_scaled(uint16_t *dst, int delta, const uint8_t *src,
+      uint32_t step, int32_t phrases, uint32_t count, uint32_t pix,
+      uint32_t rem, uint32_t hscale, const uint16_t *pal, int depth, bool trans)
+{
+   /* Source pixels per destination pixel: whole ones and 1/hscale-ths. */
+   const uint32_t whole = 0x20 / hscale, part = 0x20 % hscale;
+   const uint32_t mask  = (64u >> depth) - 1;
+
+   while (count--)
+   {
+      uint32_t v = op_fast_pixel(src, pix, depth);
+      if (!trans || v)
+         *dst = depth == 4 ? (uint16_t)v : pal[v];
+      dst += delta;
+      pix += whole;
+      rem += part;
+      if (rem >= hscale)
+      {
+         rem -= hscale;
+         pix++;
+      }
+      if (pix > mask)
+      {
+         uint32_t skip = pix >> (6 - depth);
+         pix     &= mask;
+         src     += skip * step;
+         phrases -= (int32_t)skip;
+         if (phrases <= 0)
+            return;
+      }
+   }
+}
+
+OP_FAST void op_fast_fixed(uint16_t *dst, int delta, const uint8_t *src,
+      uint32_t step, uint32_t phrases, uint32_t pix, const uint16_t *pal,
+      int depth, bool trans)
+{
+   const uint32_t per = 64u >> depth;
+
+   for (; phrases--; src += step, pix = 0)
+   {
+      if (trans && !((const uint32_t *)src)[0] && !((const uint32_t *)src)[1])
+      {
+         dst += delta * (int)(per - pix);          /* nothing to see here */
+         continue;
+      }
+      for (; pix < per; pix++, dst += delta)
+      {
+         uint32_t v = op_fast_pixel(src, pix, depth);
+         if (!trans || v)
+            *dst = depth == 4 ? (uint16_t)v : pal[v];
+      }
+   }
+}
+
+#define OP_FAST_DEPTHS(call) \
+   switch (depth) \
+   { \
+      case 0:  if (trans) call(0, true); else call(0, false); break; \
+      case 1:  if (trans) call(1, true); else call(1, false); break; \
+      case 2:  if (trans) call(2, true); else call(2, false); break; \
+      case 3:  if (trans) call(3, true); else call(3, false); break; \
+      default: if (trans) call(4, true); else call(4, false); break; \
+   }
+
+static void op_fast_scaled_line(uint16_t *dst, int delta, const uint8_t *src,
+      uint32_t step, int32_t phrases, uint32_t count, uint32_t pix,
+      uint32_t rem, uint32_t hscale, const uint16_t *pal, int depth, bool trans)
+{
+#define CALL(d, t) op_fast_scaled(dst, delta, src, step, phrases, count, pix, \
+      rem, hscale, pal, d, t)
+   OP_FAST_DEPTHS(CALL)
+#undef CALL
+}
+
+static void op_fast_fixed_line(uint16_t *dst, int delta, const uint8_t *src,
+      uint32_t step, uint32_t phrases, uint32_t pix, const uint16_t *pal,
+      int depth, bool trans)
+{
+#define CALL(d, t) op_fast_fixed(dst, delta, src, step, phrases, pix, pal, d, t)
+   OP_FAST_DEPTHS(CALL)
+#undef CALL
+}
+
+/* CLUT index bits that come from the object, and firstPix bits that count. */
+static const uint8_t op_index_mask[5]    = { 0xFE, 0xFC, 0xF0, 0x00, 0x00 };
+static const uint8_t op_firstpix_mask[5] = { 0x3E, 0x3C, 0x38, 0x30, 0x30 };
+#endif
+
 void OPProcessListNoBitmaps(int halfline)
 {
    op_skip_bitmaps = true;
@@ -1250,6 +1389,25 @@ void OPProcessFixedBitmap(uint64_t p0, uint64_t p1, bool render)
    //Let's try this:
    lbufAddress = 0x1800 + (startPos * 2);
    currentLineBuffer = &tomRam8[lbufAddress];
+
+#ifndef OP_NO_FAST
+   if (iwidth - 1 < 1024 && op_fast_allowed(depth, flagRMW))
+   {
+      const uint8_t *source = op_fast_source(data, iwidth, pitch);
+      uint32_t skip  = (firstPix & op_firstpix_mask[depth]) >> depth;
+      int32_t  first = (int32_t)(lbufAddress >> 1);
+      int32_t  last  = (int32_t)((iwidth << (6 - depth)) - skip) - 1;
+      last = flagREFLECT ? first - last : first + last;
+      if (source && first >= 0 && first < TOM_RAM_BYTES / 2
+            && last >= 0 && last < TOM_RAM_BYTES / 2)
+      {
+         op_fast_fixed_line((uint16_t *)tomRam8 + first, flagREFLECT ? -1 : 1,
+               source, pitch, iwidth, skip,
+               paletteRAM16 + (index & op_index_mask[depth]), depth, flagTRANS);
+         return;
+      }
+   }
+#endif
 
    // Render.
 
@@ -1849,6 +2007,30 @@ void OPProcessScaledBitmap(uint64_t p0, uint64_t p1, uint64_t p2, bool render)
    //       bitmap! This makes clipping & etc. MUCH, much easier...!
    lbufAddress = 0x1800 + startPos * 2;
    currentLineBuffer = &tomRam8[lbufAddress];
+
+#ifndef OP_NO_FAST
+   if (iwidth - 1 < 1024 && op_fast_allowed(depth, flagRMW)
+         && op_fast_source(data, iwidth, pitch << 3))
+   {
+      int      pixCount = (int)firstPixPixels;
+      uint64_t pixels   = 0;                       /* not used here */
+      const uint8_t *source;
+
+      OPSkipScaledDestinationPixels(clippedDestPixels, hscale, 1 << depth,
+            64 >> depth, pitch << 3, &data, &iwidth, &horizontalRemainder,
+            &pixCount, &pixels);
+      if ((int32_t)iwidth <= 0)
+         return;
+      source = op_fast_source(data, iwidth, pitch << 3);
+      if (source)
+         op_fast_scaled_line((uint16_t *)currentLineBuffer,
+               flagREFLECT ? -1 : 1, source, pitch << 3, (int32_t)iwidth,
+               visibleDestPixels, (uint32_t)pixCount, horizontalRemainder,
+               hscale, paletteRAM16 + (index & op_index_mask[depth]), depth,
+               flagTRANS);
+      return;
+   }
+#endif
 
    // Render.
 

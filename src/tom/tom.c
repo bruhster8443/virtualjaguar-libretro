@@ -958,6 +958,24 @@ void tom_render_16bpp_cry_scanline(uint32_t * backbuffer)
       return;
    }
 
+   if (pwidth_scale == 1)
+   {
+      const uint8_t  *src   = current_line_buffer;
+      const uint32_t *table = CRY16ToRGB32;
+      for (; width >= 4; width -= 4, src += 8, backbuffer += 4)
+      {
+         uint32_t c0 = GET16(src, 0), c1 = GET16(src, 2);
+         uint32_t c2 = GET16(src, 4), c3 = GET16(src, 6);
+         backbuffer[0] = table[c0];
+         backbuffer[1] = table[c1];
+         backbuffer[2] = table[c2];
+         backbuffer[3] = table[c3];
+      }
+      for (; width; width--, src += 2)
+         *backbuffer++ = table[GET16(src, 0)];
+      return;
+   }
+
    while (width >= pwidth_scale)
    {
       uint16_t color = (*current_line_buffer++) << 8;
@@ -1857,8 +1875,17 @@ void TOMExecHalfline(uint16_t halfline, bool render)
             current_line_buffer[1] = bgLO;
             bgPixel = current_line_buffer16[0];
 
-            for (i = 1; i < 720; i++)
-               current_line_buffer16[i] = bgPixel;
+            {
+               uint32_t *pair = (uint32_t *)current_line_buffer16;
+               uint32_t two   = ((uint32_t)bgPixel << 16) | bgPixel;
+               for (i = 0; i < 720 / 2; i += 4)
+               {
+                  pair[i]     = two;
+                  pair[i + 1] = two;
+                  pair[i + 2] = two;
+                  pair[i + 3] = two;
+               }
+            }
          }
 
          OPProcessList(halfline, render);

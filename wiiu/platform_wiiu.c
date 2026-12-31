@@ -4,7 +4,9 @@
 
 #include <coreinit/cache.h>
 #include <coreinit/codegen.h>
+#include <coreinit/context.h>
 #include <coreinit/core.h>
+#include <coreinit/exception.h>
 #include <coreinit/foreground.h>
 #include <coreinit/thread.h>
 #include <coreinit/memory.h>
@@ -236,4 +238,54 @@ void plat_jit(int enabled)
    if (OSGetCoreId() != core)
       OSSetThreadAffinity(OSGetCurrentThread(), 1 << core);
    RiscJitSetMemory(address, size, write_code);
+}
+
+/* ---- crashes ------------------------------------------------------------ */
+
+static void (*crash_landing)(const char *what);
+static char crash_text[1024];
+static volatile int crashed;
+static uint8_t crash_stack[64 * 1024] __attribute__((aligned(16)));
+
+static void after_crash(void)
+{
+   crash_landing(crash_text);
+   for (;;)
+      OSSleepTicks(OSMillisecondsToTicks(100));
+}
+
+/* Runs inside the exception, where little is allowed.  It notes what happened
+ * and sends the thread on to after_crash(), on a stack of its own. */
+static BOOL on_exception(OSContext *context, const char *kind)
+{
+   int used, i;
+
+   if (crashed)
+      return FALSE;                  /* crashed again: let the system have it */
+   crashed = 1;
+   used = snprintf(crash_text, sizeof(crash_text),
+         "%s at %08X, called from %08X, address %08X, dsisr %08X\n", kind,
+         (unsigned)context->srr0, (unsigned)context->lr,
+         (unsigned)context->dar, (unsigned)context->dsisr);
+   for (i = 0; i < 32 && used < (int)sizeof(crash_text) - 32; i++)
+      used += snprintf(crash_text + used, sizeof(crash_text) - used,
+            "r%d %08X%s", i, (unsigned)context->gpr[i], i % 4 == 3 ? "\n" : "  ");
+   context->srr0   = (uint32_t)(uintptr_t)after_crash;
+   context->gpr[1] = (uint32_t)(uintptr_t)(crash_stack + sizeof(crash_stack) - 64);
+   *(uint32_t *)(uintptr_t)context->gpr[1] = 0;
+   return TRUE;
+}
+
+static BOOL on_dsi(OSContext *c)       { return on_exception(c, "bad memory access"); }
+static BOOL on_isi(OSContext *c)       { return on_exception(c, "bad jump"); }
+static BOOL on_program(OSContext *c)   { return on_exception(c, "bad instruction"); }
+static BOOL on_alignment(OSContext *c) { return on_exception(c, "bad alignment"); }
+
+void plat_catch_crashes(void (*landing)(const char *what))
+{
+   crash_landing = landing;
+   OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_THREAD, OS_EXCEPTION_TYPE_DSI, on_dsi);
+   OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_THREAD, OS_EXCEPTION_TYPE_ISI, on_isi);
+   OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_THREAD, OS_EXCEPTION_TYPE_PROGRAM, on_program);
+   OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_THREAD, OS_EXCEPTION_TYPE_ALIGNMENT, on_alignment);
 }

@@ -5,8 +5,11 @@
  *   A block is a trace: it follows the not-taken side of each branch, and a
  *   taken branch leaves it.  It is cut into segments that end at branches.
  *   Each segment takes its whole cycle cost up front and leaves (BUDGET) if
- *   the slice cannot pay it, so a slice ends on exactly the instruction the
- *   interpreter would end on.
+ *   the slice cannot pay it.  A step block then takes over: one segment that
+ *   checks before every instruction, so a slice ends on exactly the one the
+ *   interpreter would end on.  Step blocks also pick up where a slice or an
+ *   interpreted instruction left off, until the next ordinary block; that
+ *   keeps ordinary blocks to places the program really jumps to.
  *
  *   Blocks reach each other through a table indexed by the target's
  *   halfword, never by patching: executable memory is read-only while it
@@ -99,6 +102,7 @@ enum { WHY_MISS, WHY_BAIL, WHY_BUDGET, WHY_IDLE, WHY_RAW, WHY_COUNT };
 struct Block
 {
    uint16_t start, bytes;      /* what it was translated from */
+   uint8_t  step;
    uint32_t entry;
    int32_t  next;              /* other blocks with the same start */
    uint32_t source;            /* copy of the Jaguar code, in source_pool */
@@ -113,7 +117,8 @@ struct Core
    uint32_t  code_size, code_pos, code_start;
    uint32_t  stub[WHY_COUNT], leave, enter;
    uint32_t *table;            /* host entry per halfword */
-   int32_t  *linked;           /* block in the table, or -1 */
+   /* These have a second half, for the step blocks. */
+   int32_t  *linked;           /* block for this halfword, or -1 */
    int32_t  *chain;            /* every block starting here, or -1 */
    uint8_t  *hot;
    struct Block *blocks;
@@ -505,13 +510,13 @@ static int flags_used(int op)
 }
 
 /* Decodes the trace at `start`; returns how many bytes it depends on. */
-static uint32_t decode(uint32_t start)
+static uint32_t decode(uint32_t start, int step)
 {
    uint32_t off = start, end = start;
    int seg = 0, live, i, run = 0, cost = 0;
 
    ninsns = 0;
-   while (ninsns < MAX_INSNS)
+   while (ninsns < (step ? MAX_SEGMENT : MAX_INSNS))
    {
       struct Insn *in = &insns[ninsns];
       uint16_t w;
@@ -566,13 +571,23 @@ static uint32_t decode(uint32_t start)
       if (in->op == 52 || in->op == 53)
       {
          run = 0;
-         if (in->p2 == 0)
+         if (in->p2 == 0 || step)
             break;
       }
    }
    if (end > cur->c.size)
       end = cur->c.size;
 
+   if (step)
+   {
+      for (i = 0; i < ninsns; i++)
+      {
+         insns[i].seg_first = 0;
+         insns[i].refund    = cur->c.cycles[insns[i].op];
+         insns[i].flags     = FLAG_Z | FLAG_N | FLAG_C;
+      }
+      return end - start;
+   }
    for (i = 0, cost = 0; i < ninsns; i++)
    {
       if (insns[i].seg_first)
@@ -1457,12 +1472,14 @@ static void emit_leave(const struct Stub *s)
    branch_out(cur, cur->stub[s->why]);
 }
 
-static int compile(uint32_t start)
+static int compile(uint32_t start, int step)
 {
    int i, ended = 0;
-   uint32_t bytes = decode(start), next;
+   uint32_t bytes = decode(start, step), next;
    struct Block *b;
-   uint32_t idx = start >> 1;
+   uint32_t idx = (start >> 1) + (step ? cur->c.size / 2 : 0);
+   /* Only an ordinary block may loop straight to its own beginning. */
+   uint32_t self = step ? 0xFFFFFFFFu : start;
 
    if (!ninsns)
       return 0;
@@ -1481,8 +1498,20 @@ static int compile(uint32_t start)
          s = new_stub(STUB_BAIL, branch_if(BLT));
          s->why = WHY_BUDGET;
       }
+      if (step)
+      {
+         if (i)                         /* the first is always affordable */
+         {
+            struct Stub *s;
+            CMPWI(29, 0);
+            s = new_stub(STUB_BAIL, branch_if(BLE));
+            s->why    = WHY_BUDGET;
+            s->refund = 0;
+         }
+         ADDI(29, 29, 0u - in->refund);
+      }
       if (in->op == 52 || in->op == 53)
-         emit_branch(in, start, &ended);
+         emit_branch(in, self, &ended);
       else
          translate(in, in->op, in->p1, in->p2, in->flags);
    }
@@ -1491,7 +1520,7 @@ static int compile(uint32_t start)
       next = insns[ninsns - 1].off + (insns[ninsns - 1].op == 38 ? 6u : 2u);
       cache_store(&rc);
       if (next < cur->c.size)
-         emit_link(next, start);
+         emit_link(next, self);
       else
       {
          load_const(12, cur->c.base + next);
@@ -1506,7 +1535,7 @@ static int compile(uint32_t start)
       if (s->kind == STUB_TAKEN)
       {
          rc = s->cache;
-         emit_taken(s->in, start);
+         emit_taken(s->in, self);
       }
       else
       {
@@ -1534,6 +1563,7 @@ static int compile(uint32_t start)
    b = &cur->blocks[cur->block_count];
    b->start  = (uint16_t)start;
    b->bytes  = (uint16_t)bytes;
+   b->step   = (uint8_t)step;
    b->entry  = (uint32_t)(uintptr_t)(cur->code + cur->code_pos);
    b->source = cur->source_used;
    b->next   = cur->chain[idx];
@@ -1552,8 +1582,13 @@ static void link_block(struct Core *k, int cpu, int n)
 {
    const struct Block *b = &k->blocks[n];
    uint32_t i;
-   k->linked[b->start >> 1] = n;
-   k->table[b->start >> 1]  = b->entry;
+   if (b->step)
+      k->linked[(b->start >> 1) + k->c.size / 2] = n;
+   else
+   {
+      k->linked[b->start >> 1] = n;
+      k->table[b->start >> 1]  = b->entry;
+   }
    for (i = b->start >> 1; i < (uint32_t)(b->start + b->bytes + 1) >> 1; i++)
       risc_jit_map[cpu][i]++;
 }
@@ -1562,8 +1597,14 @@ static void unlink_block(struct Core *k, int cpu, int n)
 {
    const struct Block *b = &k->blocks[n];
    uint32_t i;
-   k->linked[b->start >> 1] = -1;
-   k->table[b->start >> 1]  = (uint32_t)(uintptr_t)(k->code + k->stub[WHY_MISS]);
+   if (b->step)
+      k->linked[(b->start >> 1) + k->c.size / 2] = -1;
+   else
+   {
+      k->linked[b->start >> 1] = -1;
+      k->table[b->start >> 1]  =
+         (uint32_t)(uintptr_t)(k->code + k->stub[WHY_MISS]);
+   }
    for (i = b->start >> 1; i < (uint32_t)(b->start + b->bytes + 1) >> 1; i++)
       risc_jit_map[cpu][i]--;
 }
@@ -1585,11 +1626,15 @@ void RiscJitInvalidate(int cpu, uint32_t off, uint32_t len)
    from = first > RJIT_MAX_HALFWORDS ? first - RJIT_MAX_HALFWORDS : 0;
    for (i = from; i <= last; i++)
    {
-      int n = k->linked[i];
-      if (n >= 0 && (uint32_t)k->blocks[n].start + k->blocks[n].bytes > off)
+      int step;
+      for (step = 0; step < 2; step++)
       {
-         unlink_block(k, cpu, n);
-         k->stats.invalidated++;
+         int n = k->linked[i + (step ? k->c.size / 2 : 0)];
+         if (n >= 0 && (uint32_t)k->blocks[n].start + k->blocks[n].bytes > off)
+         {
+            unlink_block(k, cpu, n);
+            k->stats.invalidated++;
+         }
       }
    }
 }
@@ -1603,21 +1648,23 @@ void RiscJitFlush(int cpu)
    for (i = 0; i < k->c.size / 2; i++)
    {
       k->table[i]  = (uint32_t)(uintptr_t)(k->code + k->stub[WHY_MISS]);
-      k->linked[i] = -1;
-      k->chain[i]  = -1;
+      k->linked[i] = k->linked[i + k->c.size / 2] = -1;
+      k->chain[i]  = k->chain[i + k->c.size / 2]  = -1;
       risc_jit_map[cpu][i] = 0;
    }
-   memset(k->hot, 0, k->c.size / 2);
+   memset(k->hot, 0, k->c.size);
    k->block_count = 0;
    k->source_used = 0;
    k->code_pos    = k->code_start;
 }
 
 /* Finds or makes the block at `off`; 0 while the place is not hot. */
-static int find_block(struct Core *k, int cpu, uint32_t off)
+static int find_block(struct Core *k, int cpu, uint32_t off, int step)
 {
-   uint32_t idx = off >> 1;
+   uint32_t idx = (off >> 1) + (step ? k->c.size / 2 : 0);
    int n;
+   if (k->linked[idx] >= 0)
+      return 1;
    for (n = k->chain[idx]; n >= 0; n = k->blocks[n].next)
    {
       const struct Block *b = &k->blocks[n];
@@ -1635,7 +1682,7 @@ static int find_block(struct Core *k, int cpu, uint32_t off)
    }
    cur     = k;
    cur_cpu = cpu;
-   if (!compile(off))
+   if (!compile(off, step))
       return 0;
    link_block(k, cpu, k->chain[idx]);
    return 1;
@@ -1713,9 +1760,9 @@ static void setup(int cpu)
    if (!k->table)
    {
       k->table       = (uint32_t *)malloc(halves * sizeof(uint32_t));
-      k->linked      = (int32_t *)malloc(halves * sizeof(int32_t));
-      k->chain       = (int32_t *)malloc(halves * sizeof(int32_t));
-      k->hot         = (uint8_t *)malloc(halves);
+      k->linked      = (int32_t *)malloc(2 * halves * sizeof(int32_t));
+      k->chain       = (int32_t *)malloc(2 * halves * sizeof(int32_t));
+      k->hot         = (uint8_t *)malloc(2 * halves);
       k->blocks      = (struct Block *)malloc(MAX_BLOCKS * sizeof(struct Block));
       k->source_pool = (uint8_t *)malloc(SOURCE_POOL);
       risc_jit_map[cpu] = (uint8_t *)malloc(halves + 4);
@@ -1775,12 +1822,17 @@ int32_t RiscJitRun(int cpu, int32_t cycles, int skip_idle, int *why,
    struct Context *x = &k->ctx;
    const struct RiscJitCore *c = &k->c;
    int32_t before_run = cycles;
-   uint32_t off = *c->pc - c->base;
+   uint32_t off = *c->pc - c->base, entry, halves;
 
    *why = RJIT_INTERPRET;
    if (off >= c->size || (off & 1))
       return cycles;
-   if (k->linked[off >> 1] < 0 && !find_block(k, cpu, off))
+   halves = c->size / 2;
+   if (k->linked[off >> 1] >= 0)
+      entry = k->table[off >> 1];
+   else if (cycles > 0 && find_block(k, cpu, off, 1))
+      entry = k->blocks[k->linked[(off >> 1) + halves]].entry;
+   else
       return cycles;
 
    x->reg       = *c->reg;
@@ -1803,17 +1855,21 @@ int32_t RiscJitRun(int cpu, int32_t cycles, int skip_idle, int *why,
    for (;;)
    {
       cycles = ((enter_t)(uintptr_t)(k->code + k->enter))
-                  (x, k->table[off >> 1], cycles);
+                  (x, entry, cycles);
       if (x->reason == WHY_RAW)
       {
          *c->pc = x->pc;
          break;
       }
       *c->pc = c->base + x->pc;
-      if (x->reason != WHY_MISS || cycles <= 0)
+      if (cycles <= 0 || (x->reason != WHY_MISS && x->reason != WHY_BUDGET))
          break;
       off = x->pc;
-      if (!find_block(k, cpu, off))
+      if (x->reason == WHY_MISS && find_block(k, cpu, off, 0))
+         entry = k->table[off >> 1];
+      else if (find_block(k, cpu, off, 1))
+         entry = k->blocks[k->linked[(off >> 1) + halves]].entry;
+      else
          break;
    }
 
@@ -1835,7 +1891,8 @@ int32_t RiscJitRun(int cpu, int32_t cycles, int skip_idle, int *why,
    if (x->reason == WHY_BUDGET)
    {
       *why = RJIT_BUDGET;
-      k->stats.exit_budget++;
+      if (cycles > 0)
+         k->stats.exit_budget++;
    }
    else if (x->reason == WHY_IDLE)
    {
@@ -1843,7 +1900,21 @@ int32_t RiscJitRun(int cpu, int32_t cycles, int skip_idle, int *why,
       *jr_pc = c->base + x->jr;
    }
    else if (x->reason == WHY_BAIL)
+   {
+      const uint8_t *at = c->ram + x->pc;
+      int op = at[0] >> 2;
+      if (op == 52 || op == 53)
+      {
+         at += 2;
+         op  = at[0] >> 2;
+      }
       k->stats.exit_bail++;
+      k->stats.bail_op[op]++;
+      k->stats.bail_addr[op] =
+         (*c->reg)[op == 43 || op == 49 || op == 58 || op == 60 ? 14
+                   : op == 44 || op == 50 || op == 59 || op == 61 ? 15
+                   : ((at[0] & 3) << 3) | (at[1] >> 5)];
+   }
    return cycles;
 }
 
