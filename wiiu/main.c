@@ -1,6 +1,7 @@
 /* Virtual Jaguar for Wii U: a small frontend around the libretro core. */
 #include "platform.h"
 #include "libretro.h"
+#include "logger.h"
 
 #include <dirent.h>
 #include <stdarg.h>
@@ -24,7 +25,6 @@ static SDL_Renderer *renderer;
 static SDL_Texture *frame_texture;
 static SDL_AudioDeviceID audio_device;
 static TTF_Font *font;
-static FILE *log_file;
 
 static char *games[MAX_GAMES];
 static int game_count, selected, scroll_top, pause_choice;
@@ -38,28 +38,14 @@ static char message[256];
 static char save_path[1024];
 static void *rom_data;
 
-static void log_line(const char *fmt, ...)
-{
-   va_list args;
-   if (!log_file)
-      return;
-   va_start(args, fmt);
-   vfprintf(log_file, fmt, args);
-   va_end(args);
-   fflush(log_file);
-}
-
 /* ---- libretro callbacks ------------------------------------------------ */
 
 static void core_log(enum retro_log_level level, const char *fmt, ...)
 {
    va_list args;
-   if (!log_file || level < RETRO_LOG_INFO)
-      return;
    va_start(args, fmt);
-   vfprintf(log_file, fmt, args);
+   log_core(level, fmt, args);
    va_end(args);
-   fflush(log_file);
 }
 
 static bool environment(unsigned cmd, void *data)
@@ -76,6 +62,19 @@ static bool environment(unsigned cmd, void *data)
       case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
          *(const char **)data = plat_data_dir();
          return true;
+      case RETRO_ENVIRONMENT_GET_PERF_INTERFACE:
+         log_perf_interface((struct retro_perf_callback *)data);
+         return true;
+      case RETRO_ENVIRONMENT_GET_VARIABLE:
+      {
+         struct retro_variable *var = (struct retro_variable *)data;
+         /* The core's watchdog reports hangs and a regular state heartbeat.
+          * Every other option stays at its default. */
+         if (strcmp(var->key, "virtualjaguar_crash_detect"))
+            return false;
+         var->value = "verbose";
+         return true;
+      }
       default:
          return false;
    }
@@ -85,6 +84,7 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
 {
    SDL_Rect rect;
 
+   log_video(w, h, !data);
    if (!data || !w || !h)
       return;
    if ((int)w > texture_w || (int)h > texture_h)
@@ -110,7 +110,15 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
 static void queue_audio(const int16_t *data, size_t frames)
 {
    /* Never let more than about 1/8 s pile up, or sound lags the picture. */
-   if (audio_device && SDL_GetQueuedAudioSize(audio_device) < 48000 / 8 * 4)
+   Uint32 queued;
+   int full;
+
+   if (!audio_device)
+      return;
+   queued = SDL_GetQueuedAudioSize(audio_device);
+   full = queued >= 48000 / 8 * 4;
+   log_audio(queued, full);
+   if (!full)
       SDL_QueueAudio(audio_device, data, (Uint32)(frames * 4));
 }
 
@@ -236,11 +244,12 @@ static void write_save(void)
    file = fopen(save_path, "wb");
    if (!file)
    {
-      log_line("could not write %s\n", save_path);
+      log_line("could not write %s", save_path);
       return;
    }
    fwrite(data, 1, size, file);
    fclose(file);
+   log_line("saved %u bytes to %s", (unsigned)size, save_path);
 }
 
 static void read_save(void)
@@ -252,7 +261,7 @@ static void read_save(void)
    if (!data || !size || !(file = fopen(save_path, "rb")))
       return;
    if (fread(data, 1, size, file) != size)
-      log_line("short save file %s\n", save_path);
+      log_line("short save file %s", save_path);
    fclose(file);
 }
 
@@ -260,6 +269,7 @@ static void stop_game(void)
 {
    if (!core_loaded)
       return;
+   log_line("closing game");
    write_save();
    retro_unload_game();
    retro_deinit();
@@ -310,7 +320,7 @@ static int start_game(const char *name)
       info.size = size;
    }
 
-   log_line("loading %s\n", path);
+   log_line("loading %s (%u bytes)", path, (unsigned)info.size);
    retro_set_environment(environment);
    retro_set_video_refresh(video_refresh);
    retro_set_audio_sample(audio_sample);
@@ -320,6 +330,7 @@ static int start_game(const char *name)
    retro_init();
    if (!retro_load_game(&info))
    {
+      log_line("the core could not load it");
       retro_deinit();
       free(rom_data);
       rom_data = NULL;
@@ -331,6 +342,7 @@ static int start_game(const char *name)
    core_fps = av.timing.fps > 1.0 ? av.timing.fps : 60.0;
    if (audio_device)
       SDL_PauseAudioDevice(audio_device, 0);
+   log_game_start(core_fps);
    return 1;
 }
 
@@ -536,6 +548,8 @@ static void update_pause(uint32_t pressed)
    }
    if (resume)
    {
+      log_line("resumed");
+      log_game_start(core_fps);
       state = STATE_GAME;
       if (audio_device)
          SDL_PauseAudioDevice(audio_device, 0);
@@ -548,7 +562,6 @@ int main(int argc, char **argv)
 {
    SDL_Window *window;
    SDL_AudioSpec want;
-   char log_path[1024];
    int running = 1, foreground = 1;
    int frames = 0, i;
    Uint64 frequency, next_frame, fps_start;
@@ -559,22 +572,21 @@ int main(int argc, char **argv)
    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0 || TTF_Init() != 0)
       return 1;
    plat_init();
-   snprintf(log_path, sizeof(log_path), "%s/log.txt", plat_data_dir());
-   log_file = fopen(log_path, "w");
+   log_open(plat_rom_dir());
 
    window = SDL_CreateWindow("Virtual Jaguar", SDL_WINDOWPOS_UNDEFINED,
          SDL_WINDOWPOS_UNDEFINED, SCREEN_W, SCREEN_H, 0);
    renderer = window ? SDL_CreateRenderer(window, -1, 0) : NULL;
    if (!renderer)
    {
-      log_line("no renderer: %s\n", SDL_GetError());
+      log_line("no renderer: %s", SDL_GetError());
       return 1;
    }
    SDL_RenderSetLogicalSize(renderer, SCREEN_W, SCREEN_H);
    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
    font = plat_open_font(28);
    if (!font)
-      log_line("no font: %s\n", TTF_GetError());
+      log_line("no font: %s", TTF_GetError());
 
    memset(&want, 0, sizeof(want));
    want.freq = 48000;
@@ -583,10 +595,10 @@ int main(int argc, char **argv)
    want.samples = 1024;
    audio_device = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
    if (!audio_device)
-      log_line("no audio: %s\n", SDL_GetError());
+      log_line("no audio: %s", SDL_GetError());
 
    scan_games();
-   log_line("%d games in %s\n", game_count, plat_rom_dir());
+   log_line("%d games in %s", game_count, plat_rom_dir());
    plat_home_overlay(1);
 
    frequency = SDL_GetPerformanceFrequency();
@@ -604,11 +616,15 @@ int main(int argc, char **argv)
             running = 0;
          else if (event.type == SDL_APP_WILLENTERBACKGROUND)
          {
+            log_line("left the foreground");
             write_save();
             foreground = 0;
          }
          else if (event.type == SDL_APP_DIDENTERFOREGROUND)
+         {
+            log_line("back in the foreground");
             foreground = 1;
+         }
       }
       if (!running)
          break;
@@ -620,6 +636,8 @@ int main(int argc, char **argv)
 
       buttons = plat_buttons();
       pressed = pressed_buttons();
+      if (state == STATE_GAME && pressed)
+         log_line("buttons held 0x%05x", (unsigned)buttons);
 
       if (state == STATE_LIST)
          update_list(pressed);
@@ -629,6 +647,7 @@ int main(int argc, char **argv)
       {
          state = STATE_PAUSE;
          pause_choice = 0;
+         log_line("paused with HOME");
          write_save();
          if (audio_device)
             SDL_PauseAudioDevice(audio_device, 1);
@@ -638,15 +657,29 @@ int main(int argc, char **argv)
 
       if (state == STATE_GAME)
       {
+         log_frame_t timing;
+         Uint64 t0, t1, t2;
+
+         t0 = SDL_GetPerformanceCounter();
          retro_run();
+         t1 = SDL_GetPerformanceCounter();
          draw_game();
+         t2 = SDL_GetPerformanceCounter();
+         SDL_RenderPresent(renderer);
+         timing.run = t1 - t0;
+         timing.draw = t2 - t1;
+         timing.present = SDL_GetPerformanceCounter() - t2;
+         log_frame(&timing);
          frames++;
       }
-      else if (state == STATE_PAUSE)
-         draw_pause();
       else
-         draw_list();
-      SDL_RenderPresent(renderer);
+      {
+         if (state == STATE_PAUSE)
+            draw_pause();
+         else
+            draw_list();
+         SDL_RenderPresent(renderer);
+      }
 
       /* Run at the console's field rate (60 Hz, or 50 for PAL); menus at 60. */
       next_frame += (Uint64)(frequency /
@@ -665,7 +698,6 @@ int main(int argc, char **argv)
       else if (now - fps_start >= frequency)
       {
          measured_fps = (double)frames * frequency / (now - fps_start);
-         log_line("fps %.1f\n", measured_fps);
          frames = 0;
          fps_start = now;
       }
@@ -683,8 +715,7 @@ int main(int argc, char **argv)
    SDL_DestroyRenderer(renderer);
    SDL_DestroyWindow(window);
    plat_shutdown();
-   if (log_file)
-      fclose(log_file);
+   log_close();
    TTF_Quit();
    SDL_Quit();
    return 0;

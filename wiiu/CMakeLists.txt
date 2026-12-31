@@ -38,7 +38,7 @@ add_custom_command(OUTPUT ${CORE_LIB}
   VERBATIM)
 add_custom_target(core_lib DEPENDS ${CORE_LIB})
 
-add_executable(virtualjaguar_wiiu main.c platform_wiiu.c ${COMMON_SOURCES})
+add_executable(virtualjaguar_wiiu main.c logger.c platform_wiiu.c ${COMMON_SOURCES})
 add_dependencies(virtualjaguar_wiiu core_lib)
 target_include_directories(virtualjaguar_wiiu PRIVATE
   ${COMM}/include ${SDL_INCLUDE_DIRS})

@@ -1,0 +1,248 @@
+/* One log file per launch: events, the core's messages, and once a second a
+ * summary of where the frame time went. */
+#include "logger.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define MAX_COUNTERS        16
+#define CORE_LINES_PER_SEC  50
+
+static FILE *file;
+static Uint32 started;
+
+static struct retro_perf_counter *counters[MAX_COUNTERS];
+static retro_perf_tick_t last_total[MAX_COUNTERS], last_calls[MAX_COUNTERS];
+static int counter_count;
+
+static Uint64 frequency, window_start;
+static double target;
+static unsigned frames, late_frames, duplicates, video_w, video_h;
+static Uint64 sum_run, sum_draw, sum_present, max_run, min_run;
+static Uint32 queue_min, queue_max;
+static unsigned underruns, drops, core_lines, core_skipped;
+
+static double ms(Uint64 ticks)
+{
+   return ticks * 1000.0 / frequency;
+}
+
+void log_line(const char *fmt, ...)
+{
+   va_list args;
+   if (!file)
+      return;
+   fprintf(file, "[%9.3f] ", (SDL_GetTicks() - started) / 1000.0);
+   va_start(args, fmt);
+   vfprintf(file, fmt, args);
+   va_end(args);
+   fputc('\n', file);
+   fflush(file);
+}
+
+void log_core(enum retro_log_level level, const char *fmt, va_list args)
+{
+   static const char *const name[] = { "debug", "info", "warn", "error" };
+   size_t len = strlen(fmt);
+
+   if (!file || level < RETRO_LOG_INFO)
+      return;
+   /* A chatty core must not slow down what is being measured. */
+   if (level < RETRO_LOG_ERROR && ++core_lines > CORE_LINES_PER_SEC)
+   {
+      core_skipped++;
+      return;
+   }
+   fprintf(file, "[%9.3f] core %s: ", (SDL_GetTicks() - started) / 1000.0,
+           name[level <= RETRO_LOG_ERROR ? level : RETRO_LOG_ERROR]);
+   vfprintf(file, fmt, args);
+   if (!len || fmt[len - 1] != '\n')
+      fputc('\n', file);
+   if (level >= RETRO_LOG_WARN)
+      fflush(file);
+}
+
+void log_open(const char *dir)
+{
+   char path[1024], previous[1024];
+
+   snprintf(path, sizeof(path), "%s/virtualjaguar.log", dir);
+   snprintf(previous, sizeof(previous), "%s/virtualjaguar-previous.log", dir);
+   /* Keep the last run, in case the app is reopened before the log is read. */
+   remove(previous);
+   rename(path, previous);
+   file = fopen(path, "w");
+   started = SDL_GetTicks();
+   frequency = SDL_GetPerformanceFrequency();
+   log_line("Virtual Jaguar for Wii U, built %s %s", __DATE__, __TIME__);
+   log_line("Once a second in game: speed, frame times (ms per frame), then "
+            "each chip's time (ms per frame, calls per frame).");
+   log_line("Chip timers overlap: 68k includes gpu_sync and dsp_sync; gpu and "
+            "dsp include their sync part; op includes GPU work it starts. "
+            "Do not add them up.");
+}
+
+void log_close(void)
+{
+   if (!file)
+      return;
+   log_line("closed normally");
+   fclose(file);
+   file = NULL;
+}
+
+/* ---- the core's timers ------------------------------------------------- */
+
+static retro_time_t perf_time_usec(void)
+{
+   return (retro_time_t)(SDL_GetPerformanceCounter() * 1000000.0 /
+                         SDL_GetPerformanceFrequency());
+}
+
+static uint64_t perf_cpu_features(void) { return 0; }
+
+static retro_perf_tick_t perf_counter(void)
+{
+   return SDL_GetPerformanceCounter();
+}
+
+static void perf_register(struct retro_perf_counter *counter)
+{
+   if (counter_count >= MAX_COUNTERS)
+      return;
+   counters[counter_count++] = counter;
+   counter->registered = true;
+}
+
+static void perf_start(struct retro_perf_counter *counter)
+{
+   counter->call_cnt++;
+   counter->start = SDL_GetPerformanceCounter();
+}
+
+static void perf_stop(struct retro_perf_counter *counter)
+{
+   counter->total += SDL_GetPerformanceCounter() - counter->start;
+}
+
+static void perf_print(void) {}
+
+void log_perf_interface(struct retro_perf_callback *cb)
+{
+   counter_count = 0;
+   memset(last_total, 0, sizeof(last_total));
+   memset(last_calls, 0, sizeof(last_calls));
+   cb->get_time_usec = perf_time_usec;
+   cb->get_cpu_features = perf_cpu_features;
+   cb->get_perf_counter = perf_counter;
+   cb->perf_register = perf_register;
+   cb->perf_start = perf_start;
+   cb->perf_stop = perf_stop;
+   cb->perf_log = perf_print;
+}
+
+/* ---- once-a-second summary --------------------------------------------- */
+
+static void reset_window(void)
+{
+   int i;
+
+   window_start = SDL_GetPerformanceCounter();
+   frames = late_frames = duplicates = underruns = drops = 0;
+   sum_run = sum_draw = sum_present = max_run = 0;
+   min_run = (Uint64)-1;
+   queue_min = (Uint32)-1;
+   queue_max = 0;
+   core_lines = core_skipped = 0;
+   for (i = 0; i < counter_count; i++)
+   {
+      last_total[i] = counters[i]->total;
+      last_calls[i] = counters[i]->call_cnt;
+   }
+}
+
+void log_game_start(double target_fps)
+{
+   target = target_fps;
+   video_w = video_h = 0;
+   log_line("game running, target %.2f FPS, %d chip timers", target,
+            counter_count);
+   reset_window();
+}
+
+void log_video(unsigned w, unsigned h, int duplicate)
+{
+   if (duplicate)
+   {
+      duplicates++;
+      return;
+   }
+   if (w != video_w || h != video_h)
+   {
+      video_w = w;
+      video_h = h;
+      log_line("video size %ux%u", w, h);
+   }
+}
+
+void log_audio(Uint32 queued_bytes, int dropped)
+{
+   if (!queued_bytes)
+      underruns++;
+   if (dropped)
+      drops++;
+   if (queued_bytes < queue_min)
+      queue_min = queued_bytes;
+   if (queued_bytes > queue_max)
+      queue_max = queued_bytes;
+}
+
+static void report(Uint64 now)
+{
+   char chips[768];
+   size_t used = 0;
+   double seconds = (double)(now - window_start) / frequency;
+   int i;
+
+   log_line("speed %.1f/%.0f FPS | run avg %.1f min %.1f max %.1f | draw %.1f "
+            "| present %.1f | over budget %u/%u | repeated frames %u",
+            frames / seconds, target, ms(sum_run) / frames, ms(min_run),
+            ms(max_run), ms(sum_draw) / frames, ms(sum_present) / frames,
+            late_frames, frames, duplicates);
+   chips[0] = '\0';
+   for (i = 0; i < counter_count && used < sizeof(chips) - 80; i++)
+   {
+      const char *name = counters[i]->ident;
+      if (!strncmp(name, "vj_", 3))
+         name += 3;
+      used += snprintf(chips + used, sizeof(chips) - used, " %s %.2f (%.0f)",
+            name, ms(counters[i]->total - last_total[i]) / frames,
+            (double)(counters[i]->call_cnt - last_calls[i]) / frames);
+   }
+   log_line("chips:%s", chips);
+   log_line("audio: queued %u..%u bytes, ran dry %u times, dropped %u blocks",
+            queue_min == (Uint32)-1 ? 0 : queue_min, queue_max, underruns, drops);
+   if (core_skipped)
+      log_line("%u core messages left out this second", core_skipped);
+}
+
+void log_frame(const log_frame_t *frame)
+{
+   Uint64 now = SDL_GetPerformanceCounter();
+
+   frames++;
+   sum_run += frame->run;
+   sum_draw += frame->draw;
+   sum_present += frame->present;
+   if (frame->run > max_run)
+      max_run = frame->run;
+   if (frame->run < min_run)
+      min_run = frame->run;
+   if (ms(frame->run + frame->draw + frame->present) > 1000.0 / target)
+      late_frames++;
+   if (now - window_start >= frequency)
+   {
+      report(now);
+      reset_window();
+   }
+}
