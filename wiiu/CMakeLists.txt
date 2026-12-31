@@ -25,12 +25,26 @@ set(COMMON_SOURCES
   ${COMM}/file/file_path_io.c
   ${COMM}/time/rtime.c)
 
+# The core's DSPInit, DSPReset and vs are also names in the Wii U's sound
+# library (sndcore2), so link against a copy with those renamed.
+set(CORE_LIB ${CMAKE_CURRENT_BINARY_DIR}/libvirtualjaguar_core.a)
+add_custom_command(OUTPUT ${CORE_LIB}
+  COMMAND ${CMAKE_OBJCOPY}
+    --redefine-sym DSPInit=vj_DSPInit
+    --redefine-sym DSPReset=vj_DSPReset
+    --redefine-sym vs=vj_vs
+    ${ROOT}/virtualjaguar_libretro_wiiu.a ${CORE_LIB}
+  DEPENDS ${ROOT}/virtualjaguar_libretro_wiiu.a
+  VERBATIM)
+add_custom_target(core_lib DEPENDS ${CORE_LIB})
+
 add_executable(virtualjaguar_wiiu main.c platform_wiiu.c ${COMMON_SOURCES})
+add_dependencies(virtualjaguar_wiiu core_lib)
 target_include_directories(virtualjaguar_wiiu PRIVATE
   ${COMM}/include ${SDL_INCLUDE_DIRS})
 target_compile_options(virtualjaguar_wiiu PRIVATE -O2 -Wall ${SDL_CFLAGS_OTHER})
 target_link_libraries(virtualjaguar_wiiu
-  ${ROOT}/virtualjaguar_libretro_wiiu.a ${SDL_STATIC_LDFLAGS} m)
+  ${CORE_LIB} ${SDL_STATIC_LDFLAGS} m)
 
 wut_create_rpx(virtualjaguar_wiiu)
 wut_create_wuhb(virtualjaguar_wiiu
