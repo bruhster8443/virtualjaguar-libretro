@@ -14,6 +14,7 @@
 //
 
 #include "op.h"
+#include "line_thread.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -809,7 +810,7 @@ uint32_t opAdvObjects = 0;
 
 static bool op_fast_allowed(uint8_t depth, bool rmw)
 {
-   return depth <= 4 && !rmw && !OP_BOOT_VIDEO_ACTIVE
+   return depth <= 4 && (!rmw || lineThreadDrawing) && !OP_BOOT_VIDEO_ACTIVE
        && !shadowFBActive && !shadowHiresActive
        && !BUSOBS_ON() && !crashDetectPollWatch && !hotspotActive;
 }
@@ -923,6 +924,54 @@ static void op_fast_fixed_line(uint16_t *dst, int delta, const uint8_t *src,
 #define CALL(d, t) op_fast_fixed(dst, delta, src, step, phrases, pix, pal, d, t)
    OP_FAST_DEPTHS(CALL)
 #undef CALL
+}
+
+/* Read-modify-write objects: shadows and glows, blended pixel by pixel. */
+static void op_blend_line(uint16_t *dst, int delta, const uint8_t *src,
+      uint32_t step, int32_t phrases, uint32_t count, uint32_t pix,
+      uint32_t rem, uint32_t hscale, const uint16_t *pal, int depth, bool trans)
+{
+   const uint32_t mask = (64u >> depth) - 1;
+
+   while (count--)
+   {
+      uint32_t v = op_fast_pixel(src, pix, depth);
+      if (!trans || v)
+      {
+         uint16_t colour = depth == 4 ? (uint16_t)v : pal[v];
+         const uint8_t *c = (const uint8_t *)&colour;
+         uint8_t *d = (uint8_t *)dst;
+         d[0] = BLEND_CR(d[0], c[0]);
+         d[1] = BLEND_Y(d[1], c[1]);
+      }
+      dst += delta;
+      for (rem += 0x20; rem >= hscale; rem -= hscale)
+         pix++;
+      if (pix > mask)
+      {
+         uint32_t skip = pix >> (6 - depth);
+         pix     &= mask;
+         src     += skip * step;
+         phrases -= (int32_t)skip;
+         if (phrases <= 0)
+            return;
+      }
+   }
+}
+
+void OPLineDraw(uint16_t *dst, int delta, const uint8_t *src, uint32_t step,
+      uint32_t phrases, uint32_t count, uint32_t pix, uint32_t rem,
+      uint32_t hscale, const uint16_t *pal, int depth, bool trans, bool rmw)
+{
+   if (rmw)
+      op_blend_line(dst, delta, src, step, (int32_t)phrases,
+            hscale ? count : (phrases << (6 - depth)) - pix, pix, rem,
+            hscale ? hscale : 0x20, pal, depth, trans);
+   else if (hscale)
+      op_fast_scaled_line(dst, delta, src, step, (int32_t)phrases, count, pix,
+            rem, hscale, pal, depth, trans);
+   else
+      op_fast_fixed_line(dst, delta, src, step, phrases, pix, pal, depth, trans);
 }
 
 /* CLUT index bits that come from the object, and firstPix bits that count. */
@@ -1398,6 +1447,14 @@ void OPProcessFixedBitmap(uint64_t p0, uint64_t p1, bool render)
       int32_t  first = (int32_t)(lbufAddress >> 1);
       int32_t  last  = (int32_t)((iwidth << (6 - depth)) - skip) - 1;
       last = flagREFLECT ? first - last : first + last;
+      if (source && lineThreadDrawing
+            && LineThreadBitmap(first - 0xC00, last - 0xC00,
+                  flagREFLECT ? -1 : 1, source, pitch, iwidth, 0, skip, 0, 0,
+                  index & op_index_mask[depth], depth, flagTRANS, flagRMW))
+         return;
+      LineThreadTakeBack();
+      if (flagRMW)
+         source = NULL;
       if (source && first >= 0 && first < TOM_RAM_BYTES / 2
             && last >= 0 && last < TOM_RAM_BYTES / 2)
       {
@@ -1421,6 +1478,7 @@ void OPProcessFixedBitmap(uint64_t p0, uint64_t p1, bool render)
    // And it seems that this is wrong, index == 0 is transparent apparently... :-/
    //#define OP_USES_PALETTE_ZERO
 
+   LineThreadTakeBack();
    if (depth == 0)									// 1 BPP
    {
       int i;
@@ -2022,6 +2080,18 @@ void OPProcessScaledBitmap(uint64_t p0, uint64_t p1, uint64_t p2, bool render)
       if ((int32_t)iwidth <= 0)
          return;
       source = op_fast_source(data, iwidth, pitch << 3);
+      if (source && lineThreadDrawing)
+      {
+         int32_t first = (int32_t)(lbufAddress >> 1) - 0xC00;
+         int32_t span  = (int32_t)visibleDestPixels - 1;
+         if (LineThreadBitmap(first, flagREFLECT ? first - span : first + span,
+                  flagREFLECT ? -1 : 1, source, pitch << 3, iwidth,
+                  visibleDestPixels, (uint32_t)pixCount, horizontalRemainder,
+                  hscale, index & op_index_mask[depth], depth, flagTRANS,
+                  flagRMW))
+            return;
+         LineThreadTakeBack();
+      }
       if (source)
          op_fast_scaled_line((uint16_t *)currentLineBuffer,
                flagREFLECT ? -1 : 1, source, pitch << 3, (int32_t)iwidth,
@@ -2040,6 +2110,7 @@ void OPProcessScaledBitmap(uint64_t p0, uint64_t p1, uint64_t p2, bool render)
    // anyway.
    // This seems to be the case (at least according to the Midsummer docs)...!
 
+   LineThreadTakeBack();
    if (depth == 0)									// 1 BPP
    {
       // The LSB of flags is OPFLAG_REFLECT, so sign extend it and or 2 into it.

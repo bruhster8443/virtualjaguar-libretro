@@ -26,6 +26,7 @@ void log_perf_interface(struct retro_perf_callback *cb);
 void log_game_start(double target_fps);
 void log_frame(const log_frame_t *frame);
 void log_audio(Uint32 queued_bytes, int dropped);
+void log_upload(Uint64 ticks);     /* copying the picture, part of run */
 void log_video(unsigned w, unsigned h, int duplicate);
 
 #endif

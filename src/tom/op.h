@@ -34,6 +34,11 @@ uint64_t OPLoadPhrase(uint32_t offset);
 
 void OPProcessList(int halfline, bool render);
 void OPProcessListNoBitmaps(int halfline);
+/* One line of a 1-16 bpp bitmap into any buffer; hscale 0 is unscaled.  Safe
+ * on another thread. */
+void OPLineDraw(uint16_t *dst, int delta, const uint8_t *src, uint32_t step,
+      uint32_t phrases, uint32_t count, uint32_t pix, uint32_t rem,
+      uint32_t hscale, const uint16_t *pal, int depth, bool trans, bool rmw);
 uint32_t OPGetListPointer(void);
 void OPSetStatusRegister(uint32_t data);
 uint32_t OPGetStatusRegister(void);

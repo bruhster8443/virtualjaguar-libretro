@@ -428,6 +428,11 @@ void JERRYI2SCallback(void)
 }
 
 
+const uint8_t *JERRYGetWaveTable(void)
+{
+   return &jerry_ram_8[0xD000];
+}
+
 void JERRYInit(void)
 {
    JoystickInit();

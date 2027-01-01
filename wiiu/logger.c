@@ -1,6 +1,7 @@
 /* One log file per launch: events, the core's messages, and once a second a
  * summary of where the frame time went. */
 #include "logger.h"
+#include "line_thread.h"
 #include "risc_jit.h"
 
 #include <stdio.h>
@@ -31,6 +32,8 @@ static unsigned underruns, drops, core_lines, core_skipped;
 static unsigned frame_number, sampled;
 static int sampling;
 static struct RiscJitStats last_jit[2];
+static struct LineThreadStats last_lines;
+static Uint64 sum_upload;
 
 static double ms(Uint64 ticks)
 {
@@ -189,7 +192,7 @@ static void reset_window(void)
 
    window_start = SDL_GetPerformanceCounter();
    frames = late_frames = duplicates = underruns = drops = sampled = 0;
-   sum_run = sum_draw = sum_present = max_run = 0;
+   sum_run = sum_draw = sum_present = max_run = sum_upload = 0;
    min_run = (Uint64)-1;
    queue_min = (Uint32)-1;
    queue_max = 0;
@@ -207,6 +210,7 @@ void log_game_start(double target_fps)
    video_w = video_h = 0;
    RiscJitGetStats(0, &last_jit[0]);
    RiscJitGetStats(1, &last_jit[1]);
+   LineThreadGetStats(&last_lines);
    log_line("game running, target %.2f FPS, %d chip timers", target,
             counter_count);
    reset_window();
@@ -226,6 +230,8 @@ void log_video(unsigned w, unsigned h, int duplicate)
       log_line("video size %ux%u", w, h);
    }
 }
+
+void log_upload(Uint64 ticks) { sum_upload += ticks; }
 
 void log_audio(Uint32 queued_bytes, int dropped)
 {
@@ -262,6 +268,18 @@ static void report(Uint64 now)
             (double)(counters[i]->call_cnt - last_calls[i]) / sampled);
    }
    log_line("chips:%s", chips);
+   {
+      struct LineThreadStats lines;
+      LineThreadGetStats(&lines);
+      log_line("picture: copy %.2f ms | second core: %u lines per frame, "
+               "waited for it %.2f ms, taken back %u, full %u",
+               ms(sum_upload) / frames,
+               (lines.lines - last_lines.lines) / frames,
+               ms(lines.wait_ticks - last_lines.wait_ticks) / frames,
+               lines.taken_back - last_lines.taken_back,
+               lines.full - last_lines.full);
+      last_lines = lines;
+   }
    log_line("audio: queued %u..%u bytes, ran dry %u times, dropped %u blocks",
             queue_min == (Uint32)-1 ? 0 : queue_min, queue_max, underruns, drops);
    for (i = 0; i < 2; i++)
@@ -274,13 +292,14 @@ static void report(Uint64 now)
       if (total > 0)
          log_line("jit %s: native %.1f%% | new blocks %u, reused %u, dropped %u, "
                   "flushes %u | code %u KB | per frame: interpreted %u, "
-                  "slice ends %u", i ? "dsp" : "gpu",
+                  "stepped %u, slice ends %u", i ? "dsp" : "gpu",
                   100.0 * (now_jit.cycles_jit - last_jit[i].cycles_jit) / total,
                   now_jit.blocks - last_jit[i].blocks,
                   now_jit.relinks - last_jit[i].relinks,
                   now_jit.invalidated - last_jit[i].invalidated,
                   now_jit.flushes, now_jit.code_bytes / 1024,
                   (now_jit.exit_bail - last_jit[i].exit_bail) / frames,
+                  (now_jit.steps - last_jit[i].steps) / frames,
                   (now_jit.exit_budget - last_jit[i].exit_budget) / frames);
       if (total > 0)
       {

@@ -1850,6 +1850,28 @@ static void dsp_jit_exec_op(uint32_t opcode)
 static int dsp_jit_idle_loop(uint32_t head, uint32_t jr);
 static uint32_t dsp_jr_taken;		/* defined with the idle-loop probe */
 
+/* One pass of the untimed loop, for an instruction whose late-landing load
+ * check is known to come up empty. */
+static int dsp_jit_step(uint32_t pc, uint32_t opcode, int32_t cycles)
+{
+	const uint32_t *bank = dsp_reg;
+
+	dspExecRemaining            = cycles;
+	dsp_opcode_first_parameter  = (opcode >> 5) & 0x1F;
+	dsp_opcode_second_parameter = opcode & 0x1F;
+	dsp_pc = pc + 2;
+	dsp_executeOpcode(opcode >> 10);
+	dsp_ldx_slot = NULL;
+	if (dspFlagsRetireDelay)
+	{
+		dspFlagsRetireDelay--;
+		if (dspFlagsRetireDelay == 0)
+			DSPUpdateRegisterBanks();
+	}
+	return dsp_pc != pc + 2 || !DSP_RUNNING || IMASKCleared
+	    || dspFlagsRetireDelay || dsp_reg != bank;
+}
+
 static void dsp_jit_init(void)
 {
 	struct RiscJitCore core;
@@ -1869,6 +1891,9 @@ static void dsp_jit_init(void)
 	core.exec_op   = dsp_jit_exec_op;
 	core.idle_loop = dsp_jit_idle_loop;
 	core.cycles    = dsp_opcode_cycles;
+	core.step      = dsp_jit_step;
+	core.table_base = 0xF1D000;
+	core.table      = JERRYGetWaveTable();
 	RiscJitInitCore(RJIT_DSP, &core);
 }
 #endif
@@ -2817,6 +2842,33 @@ static int32_t DSPIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 		idleProbeOpc1  = dsp_exec_opcode_count;
 		idleProbeJrt1  = dsp_jr_taken;
 		idleProbeStage = 2;
+		/* A pass that changed nothing at all will go on changing nothing:
+		 * no second pass is needed to see a pattern. */
+		cost   = idleProbeCyc0 - cycles;
+		opcost = idleProbeOpc1 - idleProbeOpc0;
+		if (cost > 0 && idleProbeJrt1 - idleProbeJrt0 == 1
+		    && opcost == (uint32_t)idleBodyCount + 1
+		    && idleProbeFz1 == idleProbeFz0 && idleProbeFn1 == idleProbeFn0
+		    && idleProbeFc1 == idleProbeFc0 && dsp_reg == idleProbeBank
+		    && dsp_load_wb_fixups == idleProbeLdxFix
+		    && dsp_div_store_fixups == idleProbeDivFix
+		    && !memcmp(idleProbeS0, idleProbeS1, sizeof(idleProbeS0)))
+		{
+			memset(delta, 0, sizeof(delta));
+			cur = (dsp_reg == dsp_reg_bank_0) ? 0 : 32;
+			if (dsp_idle_check_body(delta, cur, 32 - cur))
+			{
+				n = (cycles / cost) - 1;
+				idleProbeStage = 0;
+				if (n <= 0)
+					return cycles;
+				cycles -= n * cost;
+				dsp_exec_opcode_count += (uint32_t)n * opcost;
+				dsp_idle_skip_fires++;
+				dsp_idle_skip_iters   += (uint32_t)n;
+				dsp_idle_skip_opcodes += (uint32_t)n * opcost;
+			}
+		}
 		return cycles;
 	}
 

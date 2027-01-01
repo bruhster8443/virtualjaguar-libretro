@@ -251,7 +251,7 @@ static DSP_NOINLINE void DSP_UNTIMED_NAME(int32_t cycles)
 			}
 			else if (why == RJIT_BUDGET)
 				jitOn = 0;
-			else
+			else if (why == RJIT_INTERPRET)
 				jitHold = 1;
 			continue;
 		}

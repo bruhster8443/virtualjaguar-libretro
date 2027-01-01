@@ -2342,6 +2342,31 @@ static void gpu_jit_exec_op(uint32_t opcode)
    executeOpcode(opcode >> 10);
 }
 
+/* One pass of GPUExec's loop, for an instruction whose late-landing load
+ * check is known to come up empty. */
+static int gpu_jit_step(uint32_t pc, uint32_t opcode, int32_t cycles)
+{
+   const uint32_t *bank = gpu_reg;
+
+   gpuExecSliceRemaining       = cycles;
+   gpu_instruction             = opcode;
+   gpu_opcode_first_parameter  = (opcode >> 5) & 0x1F;
+   gpu_opcode_second_parameter = opcode & 0x1F;
+   gpu_pc              = pc + 2;
+   gpu_bus_stall       = 0;
+   gpu_pipe_core_stall = 0;
+   executeOpcode(opcode >> 10);
+   gpu_ldx_slot = NULL;
+   if (gpuFlagsRetireDelay)
+   {
+      gpuFlagsRetireDelay--;
+      if (gpuFlagsRetireDelay == 0)
+         GPUFlagsRetire();
+   }
+   return gpu_pc != pc + 2 || !GPU_RUNNING || (gpu_control & 0x18)
+       || gpuFlagsRetireDelay || gpu_reg != bank;
+}
+
 static void gpu_jit_init(void)
 {
    struct RiscJitCore core;
@@ -2361,6 +2386,7 @@ static void gpu_jit_init(void)
    core.exec_op   = gpu_jit_exec_op;
    core.idle_loop = gpu_jit_idle_loop;
    core.cycles    = gpu_opcode_cycles;
+   core.step      = gpu_jit_step;
    RiscJitInitCore(RJIT_GPU, &core);
 }
 #endif
@@ -3371,6 +3397,31 @@ static int32_t GPUIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 		idleProbeOpc1  = gpu_exec_opcode_count;
 		idleProbeDs1   = gpu_exec_delay_slots;
 		idleProbeStage = 2;
+		/* A pass that changed nothing at all will go on changing nothing:
+		 * no second pass is needed to see a pattern. */
+		cost = idleProbeCyc0 - cycles;
+		if (cost > 0
+		    && idleProbeOpc1 - idleProbeOpc0 == (uint32_t)idleBodyCount
+		    && idleProbeFz1 == idleProbeFz0 && idleProbeFn1 == idleProbeFn0
+		    && idleProbeFc1 == idleProbeFc0 && gpu_reg == idleProbeBank
+		    && gpu_load_wb_fixups == idleProbeLdxFix
+		    && !memcmp(idleProbeS0, idleProbeS1, sizeof(idleProbeS0)))
+		{
+			memset(delta, 0, sizeof(delta));
+			cur = (gpu_reg == gpu_reg_bank_0) ? 0 : 32;
+			if (gpu_idle_check_body(delta, cur, 32 - cur))
+			{
+				n = (cycles / cost) - 1;
+				idleProbeStage = 0;
+				if (n <= 0)
+					return cycles;
+				cycles -= n * cost;
+				gpu_exec_opcode_count += (uint32_t)n * (uint32_t)idleBodyCount;
+				gpu_idle_skip_fires++;
+				gpu_idle_skip_iters   += (uint32_t)n;
+				gpu_idle_skip_opcodes += (uint32_t)n * (uint32_t)idleBodyCount;
+			}
+		}
 		return cycles;
 	}
 
@@ -3708,8 +3759,10 @@ void GPUExec(int32_t cycles)
          }
          else if (why == RJIT_BUDGET)
             jitOn = 0;
-         else
+         else if (why == RJIT_INTERPRET)
             jitHold = 1;
+         if (gpu_control & 0x08)
+            break;
          continue;
       }
 #endif
@@ -4890,9 +4943,9 @@ INLINE static void gpu_opcode_mmult(void)
          int16_t a;
          int16_t b;
          if (i & 0x01)
-            a = (int16_t)((gpu_reg_bank_1[IMM_1 + (i >> 1)] >> 16) & 0xFFFF);
+            a = (int16_t)((gpu_reg_bank_1[(IMM_1 + (i >> 1)) & 31] >> 16) & 0xFFFF);
          else
-            a = (int16_t)(gpu_reg_bank_1[IMM_1 + (i >> 1)] & 0xFFFF);
+            a = (int16_t)(gpu_reg_bank_1[(IMM_1 + (i >> 1)) & 31] & 0xFFFF);
 
          b = ((int16_t)GPUReadWord(addr + 2, GPU));
          accum += a * b;
@@ -4906,9 +4959,9 @@ INLINE static void gpu_opcode_mmult(void)
          int16_t a;
          int16_t b;
          if (i & 0x01)
-            a = (int16_t)((gpu_reg_bank_1[IMM_1 + (i >> 1)] >> 16) & 0xFFFF);
+            a = (int16_t)((gpu_reg_bank_1[(IMM_1 + (i >> 1)) & 31] >> 16) & 0xFFFF);
          else
-            a = (int16_t)(gpu_reg_bank_1[IMM_1 + (i >> 1)] & 0xFFFF);
+            a = (int16_t)(gpu_reg_bank_1[(IMM_1 + (i >> 1)) & 31] & 0xFFFF);
 
          b = ((int16_t)GPUReadWord(addr + 2, GPU));
          accum += a * b;

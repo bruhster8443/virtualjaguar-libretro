@@ -93,11 +93,12 @@ struct Context                 /* what the generated code sees through r31 */
    uint32_t  loop_cost;        /* ...and cycles of one pass */
    uint32_t  target;
    uint32_t *acc, *hidata;
-   uint32_t  op_thunk;
+   uint32_t  op_thunk, step_thunk;
    uint32_t  cpu;
+   const uint8_t *data;        /* RiscJitCore.table */
 };
 
-enum { WHY_MISS, WHY_BAIL, WHY_BUDGET, WHY_IDLE, WHY_RAW, WHY_COUNT };
+enum { WHY_MISS, WHY_BAIL, WHY_BUDGET, WHY_IDLE, WHY_RAW, WHY_STEP, WHY_COUNT };
 
 struct Block
 {
@@ -126,6 +127,8 @@ struct Core
    uint8_t  *source_pool;
    uint32_t  source_used;
    int       ready;
+   int       running;          /* native code of this core is on the stack */
+   uint32_t  unlinked;         /* counts blocks taken out of use */
 };
 
 uint8_t *risc_jit_map[2];
@@ -368,16 +371,17 @@ struct Insn
 };
 
 /* Everything a cold path needs; they are emitted after the hot code. */
-enum { STUB_BAIL, STUB_TAKEN, STUB_MEMORY };
+enum { STUB_BAIL, STUB_TAKEN, STUB_MEMORY, STUB_STEP };
 struct Stub
 {
    int kind, from, resume;
    uint16_t off;
-   uint8_t refund, why;
+   uint8_t refund, why, slot;
    struct Cache cache;
    const struct Insn *in;
-   uint8_t load, size, reg;    /* STUB_MEMORY */
+   uint8_t load, size, reg;    /* STUB_MEMORY; STUB_STEP but for size */
    uint8_t external;
+   uint16_t opcode;            /* STUB_STEP */
 };
 
 static struct Stub  stubs[MAX_STUBS];
@@ -391,6 +395,8 @@ static int          cur_cpu;
 static uint16_t at_off;
 static uint8_t  at_refund;
 static int      in_slot;
+static uint16_t at_opcode;
+static int      slot_late;     /* Insn.late for the delay slot */
 static struct Cache before;    /* the cache as the interpreter must find it */
 
 static struct Stub *new_stub(int kind, int from)
@@ -408,11 +414,21 @@ static struct Stub *new_stub(int kind, int from)
    s->off    = at_off;
    s->refund = at_refund;
    s->why    = WHY_BAIL;
+   s->slot   = (uint8_t)in_slot;
    s->cache  = before;
    return s;
 }
 
-static void bail_if(int bo, int bi) { new_stub(STUB_BAIL, branch_if(bo, bi)); }
+/* Hands this instruction to the core's handler, and comes back to wherever
+ * resume is set to.  In a delay slot the interpreter must redo the branch. */
+static struct Stub *step_from(int from, int load, int h)
+{
+   struct Stub *s = new_stub(in_slot ? STUB_BAIL : STUB_STEP, from);
+   s->load   = (uint8_t)load;
+   s->reg    = (uint8_t)h;
+   s->opcode = at_opcode;
+   return s;
+}
 
 /* ---- which instructions ------------------------------------------------- */
 
@@ -783,7 +799,7 @@ static void emit_ram_phrase(int load, int h)
 static void emit_load(const struct Insn *in, int op, int p1, int p2, int late)
 {
    int known, h, size = access_size(op), from;
-   int external = !late && !in_slot;    /* see load_lands_late */
+   int external = !late;                /* see load_lands_late */
    uint32_t a = 0, local;
    struct Stub *s;
 
@@ -816,9 +832,10 @@ static void emit_load(const struct Insn *in, int op, int p1, int p2, int late)
          reg_write(p2);
          return;
       }
-      new_stub(STUB_BAIL, test_ram(size));
       h = reg_write(p2);
+      s = step_from(test_ram(size), 1, h);
       emit_ram_phrase(1, h);
+      s->resume = ncode;
       return;
    }
    h    = reg_write(p2);                /* may store another register */
@@ -831,6 +848,7 @@ static void emit_load(const struct Insn *in, int op, int p1, int p2, int late)
    s->size     = (uint8_t)size;
    s->reg      = (uint8_t)h;
    s->external = (uint8_t)external;
+   s->opcode   = at_opcode;
    s->resume   = ncode;
 }
 
@@ -838,7 +856,7 @@ static void emit_store(int op, int p1, int p2)
 {
    int known, h, size = access_size(op), from;
    uint32_t a = 0, local;
-   struct Stub *s;
+   struct Stub *s, *changed;
 
    h = reg_read(p2);
    address(op, p1, &known, &a);
@@ -856,18 +874,20 @@ static void emit_store(int op, int p1, int p2)
       if (local >= cur->c.size && a >= 0x200000)
       {
          /* a hardware register: always the interpreter's */
-         new_stub(STUB_BAIL, branch());
+         s = step_from(branch(), 0, 0);
+         s->resume = ncode;
          return;
       }
       load_const(3, a);
    }
    if (size != 4)
    {
-      new_stub(STUB_BAIL, test_ram(size));
+      s = step_from(test_ram(size), 0, 0);
       if (size == 8)
          emit_ram_phrase(0, h);
       else
          emit_access(0, size, h, 27, 3);
+      s->resume = ncode;
       return;
    }
    from = test_local();
@@ -879,13 +899,14 @@ static void emit_store(int op, int p1, int p2)
    RLWINM(6, 4, 31, 1, 31);
    LHZX(5, 5, 6);
    CMPWI(5, 0);
-   bail_if(BNE);
+   changed = step_from(branch_if(BNE), 0, 0);
    STWX(h, 28, 4);
    s->load     = 0;
    s->size     = 4;
    s->reg      = (uint8_t)h;
    s->external = 1;
-   s->resume   = ncode;
+   s->opcode   = at_opcode;
+   s->resume   = changed->resume = ncode;
 }
 
 /* Runs one instruction through the interpreter's handler. */
@@ -992,6 +1013,7 @@ static void translate(const struct Insn *in, int op, int p1, int p2,
    int m, n;
    uint32_t q = (uint32_t)(p1 ? p1 : 32);
 
+   at_opcode = (uint16_t)((op << 10) | (p1 << 5) | p2);
    if (op_is_thunk(op))
    {
       emit_thunk(op, p1, p2);
@@ -999,7 +1021,7 @@ static void translate(const struct Insn *in, int op, int p1, int p2,
    }
    if (op_is_load(op))
    {
-      emit_load(in, op, p1, p2, in_slot ? 1 : in->late);
+      emit_load(in, op, p1, p2, in_slot ? slot_late : in->late);
       return;
    }
    if (op_is_store(op))
@@ -1321,7 +1343,17 @@ static void emit_taken(const struct Insn *in, uint32_t start)
       target = in->off + 2
              + (uint32_t)((in->p1 & 16 ? (int)in->p1 - 32 : in->p1) * 2);
 
-   in_slot = 1;
+   in_slot   = 1;
+   slot_late = 1;
+   if (in->op == 53 && op_is_load(in->slot_op) && target + 2 <= cur->c.size
+       && !load_lands_late(target, in->slot_p2))
+   {
+      /* Fine as long as the target is still the instruction it is now. */
+      emit(D_FORM(40, 5, 28, target));                      /* lhz */
+      CMPLWI(5, peek(target));
+      new_stub(STUB_BAIL, branch_if(BNE));
+      slot_late = 0;
+   }
    translate(in, in->slot_op, in->slot_p1, in->slot_p2,
              FLAG_Z | FLAG_N | FLAG_C);
    in_slot = 0;
@@ -1459,6 +1491,19 @@ static void emit_memory_stub(struct Stub *s)
          point(branch(), s->resume);
          land(cart);
          land(cart2);
+         if (cur->c.table)
+         {
+            int other;
+            ADDIS(5, 3, (0u - cur->c.table_base + 0x8000) >> 16);
+            if ((0u - cur->c.table_base) & 0xFFFF)
+               ADDI(5, 5, 0u - cur->c.table_base);
+            CMPLWI(5, 0xFFF);
+            other = branch_if(BGT);
+            LWZ(6, CTX(data), 31);
+            emit_access(1, s->size, s->reg, 6, 5);
+            point(branch(), s->resume);
+            land(other);
+         }
       }
    }
 }
@@ -1470,6 +1515,59 @@ static void emit_leave(const struct Stub *s)
       ADDI(29, 29, s->refund);
    LI(4, s->off >> 1);
    branch_out(cur, cur->stub[s->why]);
+}
+
+/* One instruction through RiscJitCore.step. */
+static int step_thunk(struct Context *ctx, uint32_t off, uint32_t opcode,
+                      int32_t cycles)
+{
+   struct Core *k = &cores[ctx->cpu];
+   const struct RiscJitCore *c = &k->c;
+   uint32_t unlinked = k->unlinked, op = opcode >> 10;
+   int leave;
+
+   *c->flag_z = (uint8_t)(ctx->zres == 0);
+   *c->flag_n = (uint8_t)(ctx->nres >> 31);
+   *c->flag_c = (uint8_t)(ctx->carry != 0);
+   k->stats.steps++;
+   k->stats.bail_op[op]++;
+   k->stats.bail_addr[op] =
+      (*c->reg)[op == 43 || op == 49 || op == 58 || op == 60 ? 14
+                : op == 44 || op == 50 || op == 59 || op == 61 ? 15
+                : (opcode >> 5) & 31];
+   leave = c->step(c->base + off, opcode, cycles);
+   ctx->zres  = *c->flag_z ? 0 : 1;
+   ctx->nres  = *c->flag_n ? 0x80000000u : 0;
+   ctx->carry = *c->flag_c ? 1 : 0;
+   return leave || k->unlinked != unlinked;
+}
+
+static void emit_step(const struct Stub *s)
+{
+   int stay;
+   cache_store(&s->cache);
+   STW(26, CTX(zres), 31);
+   STW(25, CTX(nres), 31);
+   STW(24, CTX(carry), 31);
+   LWZ(0, CTX(step_thunk), 31);
+   MR(3, 31);
+   LI(4, s->off);
+   LI(5, 0);
+   ORI(5, 5, s->opcode);
+   ADDI(6, 29, s->refund);
+   MTCTR(0);
+   BCTRL();
+   LWZ(26, CTX(zres), 31);
+   LWZ(25, CTX(nres), 31);
+   LWZ(24, CTX(carry), 31);
+   CMPWI(3, 0);
+   stay = branch_if(BEQ);
+   ADDI(29, 29, s->refund - cur->c.cycles[s->opcode >> 10]);
+   branch_out(cur, cur->stub[WHY_STEP]);
+   land(stay);
+   if (s->load)
+      LWZ(s->reg, (s->opcode & 31) * 4, 30);
+   point(branch(), s->resume);
 }
 
 static int compile(uint32_t start, int step)
@@ -1541,7 +1639,11 @@ static int compile(uint32_t start, int step)
       {
          if (s->kind == STUB_MEMORY)
             emit_memory_stub(s);
-         emit_leave(s);
+         if (s->kind == STUB_STEP
+             || (s->kind == STUB_MEMORY && s->external && !s->slot))
+            emit_step(s);
+         else
+            emit_leave(s);
       }
    }
    if (failed)
@@ -1597,6 +1699,7 @@ static void unlink_block(struct Core *k, int cpu, int n)
 {
    const struct Block *b = &k->blocks[n];
    uint32_t i;
+   k->unlinked++;
    if (b->step)
       k->linked[(b->start >> 1) + k->c.size / 2] = -1;
    else
@@ -1645,6 +1748,7 @@ void RiscJitFlush(int cpu)
    uint32_t i;
    if (!k->table)
       return;
+   k->unlinked++;
    for (i = 0; i < k->c.size / 2; i++)
    {
       k->table[i]  = (uint32_t)(uintptr_t)(k->code + k->stub[WHY_MISS]);
@@ -1732,7 +1836,7 @@ static int build_stubs(struct Core *k)
       k->stub[i] = (uint32_t)ncode * 4;
       if (i == WHY_RAW)
          STW(12, CTX(pc), 31);
-      else
+      else if (i != WHY_STEP)               /* the handler has set pc */
       {
          RLWINM(4, 4, 1, 0, 30);
          STW(4, CTX(pc), 31);
@@ -1827,6 +1931,11 @@ int32_t RiscJitRun(int cpu, int32_t cycles, int skip_idle, int *why,
    *why = RJIT_INTERPRET;
    if (off >= c->size || (off & 1))
       return cycles;
+   if (k->running)                     /* an access came back to this core */
+   {
+      *why = RJIT_BUDGET;
+      return cycles;
+   }
    halves = c->size / 2;
    if (k->linked[off >> 1] >= 0)
       entry = k->table[off >> 1];
@@ -1850,12 +1959,18 @@ int32_t RiscJitRun(int cpu, int32_t cycles, int skip_idle, int *why,
    x->acc       = (uint32_t *)c->acc;
    x->hidata    = c->hidata;
    x->op_thunk  = (uint32_t)(uintptr_t)op_thunk;
+   x->step_thunk = (uint32_t)(uintptr_t)step_thunk;
    x->cpu       = (uint32_t)cpu;
+   x->data      = c->table;
 
    for (;;)
    {
+      k->running = 1;
       cycles = ((enter_t)(uintptr_t)(k->code + k->enter))
                   (x, entry, cycles);
+      k->running = 0;
+      if (x->reason == WHY_STEP)
+         break;
       if (x->reason == WHY_RAW)
       {
          *c->pc = x->pc;
@@ -1894,6 +2009,8 @@ int32_t RiscJitRun(int cpu, int32_t cycles, int skip_idle, int *why,
       if (cycles > 0)
          k->stats.exit_budget++;
    }
+   else if (x->reason == WHY_STEP)
+      *why = RJIT_AGAIN;
    else if (x->reason == WHY_IDLE)
    {
       *why   = RJIT_IDLE;

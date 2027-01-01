@@ -13,6 +13,7 @@
 extern "C" {
 #endif
 
+const uint8_t *JERRYGetWaveTable(void);	/* $F1D000, 4 KB */
 void JERRYInit(void);
 void JERRYReset(void);
 void JERRYDone(void);

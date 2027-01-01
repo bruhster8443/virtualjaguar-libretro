@@ -86,6 +86,7 @@ static bool environment(unsigned cmd, void *data)
 static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch)
 {
    SDL_Rect rect;
+   Uint64 start;
 
    log_video(w, h, !data);
    if (!data || !w || !h)
@@ -107,7 +108,9 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
    rect.y = 0;
    rect.w = (int)w;
    rect.h = (int)h;
+   start = SDL_GetPerformanceCounter();
    SDL_UpdateTexture(frame_texture, &rect, data, (int)pitch);
+   log_upload(SDL_GetPerformanceCounter() - start);
 }
 
 static void queue_audio(const int16_t *data, size_t frames)
@@ -306,6 +309,7 @@ static void stop_game(void)
       return;
    log_line("closing game");
    write_save();
+   plat_line_thread(0);
    retro_unload_game();
    retro_deinit();
    core_loaded = 0;
@@ -369,11 +373,16 @@ static int start_game(const char *name)
    plat_jit(jit_available && !(buttons & PAD_ZL));
    log_line("jit: %s", !jit_available ? "not available"
             : (buttons & PAD_ZL) ? "off, ZL was held" : "on");
+   /* Likewise ZR and the second core. */
+   plat_line_thread(!(buttons & PAD_ZR));
+   log_line("drawing on a second core: %s",
+            (buttons & PAD_ZR) ? "off, ZR was held" : "on");
    log_flush();
    retro_init();
    if (!retro_load_game(&info))
    {
       log_line("the core could not load it");
+      plat_line_thread(0);
       retro_deinit();
       free(rom_data);
       rom_data = NULL;
@@ -435,6 +444,26 @@ static void test_codegen(const char *cache)
       fclose(file);
    if (!jit_available)
       snprintf(message, sizeof(message), "JIT off: its test failed");
+}
+
+/* Once: can the other cores run generated code?  Only for the log. */
+static void test_cores(const char *cache)
+{
+   char marker[1100];
+   FILE *file;
+
+   snprintf(marker, sizeof(marker), "%s/coretest.done", cache);
+   if (!jit_available || (file = fopen(marker, "r")))
+   {
+      if (jit_available)
+         fclose(file);
+      return;
+   }
+   /* Written first, so that it can never stop the app from starting twice. */
+   if (!(file = fopen(marker, "w")))
+      return;
+   fclose(file);
+   plat_test_cores();
 }
 
 /* ---- drawing ----------------------------------------------------------- */
@@ -715,6 +744,7 @@ int main(int argc, char **argv)
 
    plat_catch_crashes(crash_landing);
    test_codegen(cache_dir);
+   test_cores(cache_dir);
    scan_games();
    log_line("%d games in %s", game_count, plat_rom_dir());
    plat_home_overlay(1);

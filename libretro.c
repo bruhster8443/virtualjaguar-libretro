@@ -57,6 +57,7 @@ int64_t rfread(void* buffer, size_t elem_size, size_t elem_count, RFILE* stream)
 #include "blit_memo.h"
 #include "texdump.h"
 #include "texreplace.h"
+#include "line_thread.h"
 #include "tom.h"
 #include "blitter.h"
 #include "gpu.h"
@@ -5832,6 +5833,7 @@ bool retro_serialize(void *data, size_t size)
 
    /* Large memory blocks */
    STATE_SAVE_BUF(buf, jaguarMainRAM, 0x200000);  /* 2 MB main RAM */
+   LineThreadTakeBack();
    STATE_SAVE_BUF(buf, tomRam8, 0x4000);           /* 16 KB TOM registers */
 
    STATE_SAVE_BUF(buf, jerry_ram_8, 0x10000);      /* 64 KB JERRY registers */
@@ -6067,6 +6069,7 @@ bool retro_unserialize(const void *data, size_t size)
 
    /* Large memory blocks */
    STATE_LOAD_BUF(buf, jaguarMainRAM, 0x200000);
+   LineThreadTakeBack();
    STATE_LOAD_BUF(buf, tomRam8, 0x4000);
 
    STATE_LOAD_BUF(buf, jerry_ram_8, 0x10000);
@@ -9188,6 +9191,7 @@ void retro_run(void)
    instr_trace_frame_begin();
    BUSTL_BEGIN_FRAME();
    JaguarExecuteNew();
+   LineThreadFlush();
    BUSTL_END_FRAME();
    instr_trace_frame_end();
    BUSPROF_END_FRAME();

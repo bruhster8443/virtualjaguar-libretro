@@ -253,6 +253,7 @@
 //	F02298            W   xxxxxxxx xxxxxxxx xxxxxxxx xxxxxxxx   B_Z0 - Z0
 //	------------------------------------------------------------
 
+#include "line_thread.h"
 #include "tom.h"
 #include "tom_scan_simd_neon.h"
 #include "tom_scan_simd_sse2.h"
@@ -1781,6 +1782,70 @@ static void tom_op_window(uint16_t *start, uint16_t *end, uint16_t *late_end)
    }
 }
 
+/* ---- lines for the drawing thread (line_thread.h) ---- */
+
+static const uint32_t *tom_scanline_table(void)
+{
+   switch (TOMGetVideoMode())
+   {
+      case 0:  return CRY16ToRGB32;
+      case 3:
+      case 7:  return RGB16ToRGB32;
+      case 4:  return MIX16ToRGB32;
+      default: return NULL;
+   }
+}
+
+static bool tom_line_queueable(void)
+{
+   return !shadowFBActive && !shadowHiresActive && shadowHiresN == 1
+       && !OP_BOOT_VIDEO_ACTIVE && tom_scanline_table();
+}
+
+/* What tom_render_16bpp_*_scanline and TOMFillPastHDE would do, as numbers. */
+static bool tom_queue_scanline(uint32_t *row)
+{
+   struct LineOutput o;
+   uint32_t pwidth = ((GET16(tomRam8, VMODE) & PWIDTH) >> 9) + 1;
+   uint32_t repeat = (pwidth >= 8) ? (pwidth / 4) : 1;
+   uint32_t left   = TOMGetLeftVisibleHC(), right = TOMGetRightVisibleHC();
+   int16_t  start  = GET16(tomRam8, HDB1) - (int16_t)left;
+   uint16_t width  = tomWidth;
+   uint8_t  g = tomRam8[BORD1], r = tomRam8[BORD1 + 1], b = tomRam8[BORD2 + 1];
+
+   start /= (int16_t)pwidth;
+   o.row    = row;
+   o.table  = tom_scanline_table();
+   o.border = 0xFF000000 | (r << 16) | (g << 8) | (b << 0);
+   o.left   = 0;
+   o.src    = 0;
+   if (!o.table)
+      return false;
+   if (start < 0)
+      o.src = (uint16_t)(2 * -start);
+   else
+   {
+      uint16_t shown = (uint16_t)((uint16_t)start * repeat);
+      if (shown > width)
+         shown = width;
+      o.left = shown;
+      width -= shown;
+   }
+   o.width     = width;
+   o.repeat    = (uint16_t)repeat;
+   o.fill_from = o.fill_to = 0;
+   if (right > left)
+   {
+      uint32_t col = ((right - left) / pwidth) * repeat;
+      if (col < tomWidth)
+      {
+         o.fill_from = (uint16_t)col;
+         o.fill_to   = (uint16_t)tomWidth;
+      }
+   }
+   return LineThreadOutput(&o);
+}
+
 void TOMExecHalfline(uint16_t halfline, bool render)
 {
    unsigned i;
@@ -1849,8 +1914,22 @@ void TOMExecHalfline(uint16_t halfline, bool render)
       {
          uint8_t * VJ_RESTRICT current_line_buffer = (uint8_t *)&tomRam8[0x1800];
          uint8_t bgHI = tomRam8[BG], bgLO = tomRam8[BG + 1];
+         bool queued = tom_line_queueable() && LineThreadBeginLine();
+
+         if (!queued)
+            LineThreadTakeBack();
 
          // Clear line buffer with BG
+         if (queued)
+         {
+            if (GET16(tomRam8, VMODE) & BGEN)
+            {
+               uint16_t colour;
+               memcpy(&colour, &tomRam8[BG], 2);
+               LineThreadClear(colour);
+            }
+         }
+         else
          if (GET16(tomRam8, VMODE) & BGEN) // && (CRY or RGB16)...
          {
             /* Widened from 1440 byte stores to 720 word stores (#569/P8).
@@ -1968,11 +2047,15 @@ void TOMExecHalfline(uint16_t halfline, bool render)
             if (OP_BOOT_VIDEO_ACTIVE)
                OPBootVideoScanout(tomRam8 + 0x1800, false);
 #endif
-            if (shadowHiresActive)
+            if (lineThreadDrawing && tom_queue_scanline(TOMCurrentLine))
+               ;
+            else if (LineThreadTakeBack(), shadowHiresActive)
                tom_render_scanline_hires(TOMCurrentLine);
             else
                scanline_render[TOMGetVideoMode()](TOMCurrentLine);
-            TOMFillPastHDE(TOMCurrentLine, hiresRowScale);
+            if (!lineThreadDrawing)
+               TOMFillPastHDE(TOMCurrentLine, hiresRowScale);
+            lineThreadDrawing = 0;
 #ifdef VJ_TRACE
             if (OP_BOOT_VIDEO_ACTIVE)
                OPBootVideoScanout(tomRam8 + 0x1800, true);
@@ -2076,6 +2159,7 @@ void TOMReset(void)
 {
    OPReset();
    BlitterReset();
+   LineThreadTakeBack();
    memset(tomRam8, 0x00, 0x4000);
    tomOPLineActive = 0;
 
@@ -2270,6 +2354,8 @@ uint8_t TOMReadByte(uint32_t offset, uint32_t who)
 
    if (!TOMReadable(offset))
       return tomRam8[MEMCON1 + (offset & 1)];
+   if (lineThreadHasLine && (offset & 0x3FFF) >= 0x1800)
+      LineThreadTakeBack();
    return tomRam8[offset & 0x3FFF];
 }
 
@@ -2367,8 +2453,11 @@ void TOMWriteByte(uint32_t offset, uint8_t data, uint32_t who)
       // Writing to one CLUT writes to the other
       offset &= 0x5FF;		// Mask out $F00600 (restrict to $F00400-5FF)
       tomRam8[offset] = data, tomRam8[offset + 0x200] = data;
+      lineThreadClutDirty = 1;
    }
 
+   if ((offset & 0x3FFF) >= 0x1800)
+      LineThreadTakeBack();
    offset &= 0x3FFF;
    /* Any write to OBF releases an OP halted on a GPU object (see
     * OPProcessList OBJECT_TYPE_GPU). */
@@ -2494,6 +2583,7 @@ void TOMWriteWordPart(uint32_t offset, uint16_t data, uint32_t who, int long_tai
 //#warning "!!! Watch out for unaligned writes here !!! FIX !!!"
       SET16(tomRam8, offset, data);
       SET16(tomRam8, offset + 0x200, data);
+      lineThreadClutDirty = 1;
    }
 
    offset &= 0x3FFF;

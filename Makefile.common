@@ -84,6 +84,7 @@ SOURCES_C :=  \
 	$(CORE_DIR)/src/core/perf_counters.c \
 	$(CORE_DIR)/src/core/perf_iface.c \
 	$(CORE_DIR)/src/core/risc_jit_ppc.c \
+	$(CORE_DIR)/src/tom/line_thread.c \
 	$(CORE_DIR)/src/core/crash_detect.c \
 	$(CORE_DIR)/src/core/event.c \
 	$(CORE_DIR)/src/jerry/eeprom.c \
