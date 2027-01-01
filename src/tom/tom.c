@@ -2354,7 +2354,7 @@ uint8_t TOMReadByte(uint32_t offset, uint32_t who)
 
    if (!TOMReadable(offset))
       return tomRam8[MEMCON1 + (offset & 1)];
-   if (lineThreadHasLine && (offset & 0x3FFF) >= 0x1800)
+   if (lineThreadHasLine && (offset & 0x3FFF) >= 0x1700)
       LineThreadTakeBack();
    return tomRam8[offset & 0x3FFF];
 }
@@ -2456,7 +2456,7 @@ void TOMWriteByte(uint32_t offset, uint8_t data, uint32_t who)
       lineThreadClutDirty = 1;
    }
 
-   if ((offset & 0x3FFF) >= 0x1800)
+   if ((offset & 0x3FFF) >= 0x1700)
       LineThreadTakeBack();
    offset &= 0x3FFF;
    /* Any write to OBF releases an OP halted on a GPU object (see

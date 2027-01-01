@@ -630,7 +630,7 @@ else ifeq ($(platform), wiiu)
 	CXX = $(DEVKITPPC)/bin/powerpc-eabi-g++$(EXE_EXT)
 	AR = $(DEVKITPPC)/bin/powerpc-eabi-ar$(EXE_EXT)
 	STATIC_LINKING = 1
-	FLAGS += -DGEKKO -DWIIU -DMSB_FIRST -DVJ_RISC_JIT
+	FLAGS += -DGEKKO -DWIIU -DMSB_FIRST -DVJ_RISC_JIT -DVIDEO_PITCH_ALIGN=64
 	FLAGS += -mcpu=750 -meabi -mhard-float -ffunction-sections -fdata-sections
 
 # CTR (3DS)

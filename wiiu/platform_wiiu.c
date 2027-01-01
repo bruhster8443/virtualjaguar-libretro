@@ -142,17 +142,6 @@ void plat_quit_to_system(void)
 const char *plat_rom_dir(void)  { return rom_dir; }
 const char *plat_data_dir(void) { return data_dir; }
 
-/* The console's own system font, so none has to be shipped. */
-TTF_Font *plat_open_font(int size)
-{
-   void *data = NULL;
-   uint32_t length = 0;
-
-   if (!OSGetSharedData(OS_SHAREDDATATYPE_FONT_STANDARD, 0, &data, &length))
-      return NULL;
-   return TTF_OpenFontRW(SDL_RWFromConstMem(data, (int)length), 1, size);
-}
-
 /* Writes "return value" into the code area, then calls it. */
 static int generate_and_run(uint32_t *code, uint16_t value)
 {
@@ -298,7 +287,14 @@ static int start_worker(OSThreadEntryPointFn entry, int core, const char *name)
 static void line_sleep(void)     { OSWaitEvent(&line_event); }
 static void line_wake(void)      { OSSignalEvent(&line_event); }
 static uint32_t line_ticks(void) { return (uint32_t)OSGetTick(); }
-static const struct LineThreadOS line_os = { line_sleep, line_wake, line_ticks };
+/* The picture is copied by DMA, which does not look into this core's cache. */
+static void line_clean(const void *start, uint32_t bytes)
+{
+   DCStoreRangeNoSync((void *)(uintptr_t)start, bytes);
+}
+static const struct LineThreadOS line_os = {
+   line_sleep, line_wake, line_clean, line_ticks
+};
 
 static int line_main(int argc, void *argv)
 {

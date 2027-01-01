@@ -2233,6 +2233,14 @@ static double bm2_trace_threshold_ms = 0.3; /* dump any blit slower than this */
 static uint64_t bm2_trace_t0;
 #endif
 
+#ifdef BLITTER_DIRECT_TEST
+int blitterDirectOff, blitterDirectUsed;
+#define BLITTER_DIRECT_ON() (!blitterDirectOff && ++blitterDirectUsed)
+#else
+#define BLITTER_DIRECT_ON() true
+#endif
+#include "blitter_direct.h"
+
 void BlitterMidsummer2(void)
 {
    uint32_t cmd = (PERF_INC(blitter_calls), GET32(blitter_ram, COMMAND));
@@ -2604,6 +2612,125 @@ void BlitterMidsummer2(void)
             loshd0 = (pobbsel0 ? pobb0 : shftv0) & 0x07;
             srcshift = (srcen || pobbsel0 ? loshd0 : 0);
             srcshift |= (srcen && phrase_mode ? shftv0 & 0x38 : 0);
+         }
+
+         /* The usual kinds of blit, computed directly: blitter_direct.h. */
+         if (!never_ends && !bcompen && !srcenz && !adddsel
+               && (srcen || !srcenx) && !(gourd && srcshade)
+               && a2addx != 3 && !(a1addx == 3 && a1addy)
+               && (!srcen || a1_pixsize == a2_pixsize)
+               && (pixsize == 4
+                  || (pixsize == 3 && !dstenz && !dstwrz && !gourz)
+                  || (pixsize == 5 && phrase_mode && !dcompen && zmode == 0
+                     && !dstenz && !dstwrz && !gourz))
+               && (phrase_mode || !srcenx)
+               && !shadowHiresActive && !shadowFBPrecision
+               && !blitMemoMode && !blitMemoRecording
+               && BLITTER_DIRECT_ON())
+         {
+            struct BdLine l;
+            struct BdChannel a1, a2;
+            bool a2masked = (blitter_ram[A2_FLAGS + 2] & 0x80) != 0;
+
+            memset(&a1, 0, sizeof(a1));
+            memset(&a2, 0, sizeof(a2));
+            a1.x = (uint16_t)a1_x;
+            a1.y = (uint16_t)a1_y;
+            a1.fx = a1_frac_x;
+            a1.fy = a1_frac_y;
+            a1.andx = a1.maskx = a1.masky = 0xFFFF;
+            a1.ya = a1_ya_cached;
+            a1.base = a1_base >> 3;
+            a1.ps = a1_pixsize;
+            a1.mul = (uint8_t)(a1_pitch == 3 ? 3 : 1 << a1_pitch);
+            a1.width = a1_width;
+            a1.z = a1_zoffset & 3;
+            a2.x = (uint16_t)a2_x;
+            a2.y = (uint16_t)a2_y;
+            a2.andx = 0xFFFF;
+            a2.maskx = a2masked ? GET16(blitter_ram, A2_MASK + 2) : 0xFFFF;
+            a2.masky = a2masked ? GET16(blitter_ram, A2_MASK + 0) : 0xFFFF;
+            a2.ya = a2_ya_cached;
+            a2.base = a2_base >> 3;
+            a2.ps = a2_pixsize;
+            a2.mul = (uint8_t)(a2_pitch == 3 ? 3 : 1 << a2_pitch);
+            a2.width = a2_width;
+            a2.z = a2_zoffset & 3;
+            if (a1addx == 3)
+            {
+               a1.dx  = (uint16_t)a1_inc_x;
+               a1.dy  = (uint16_t)a1_inc_y;
+               a1.dfx = a1_incf_x;
+               a1.dfy = a1_incf_y;
+            }
+            else
+            {
+               a1.dx = (uint16_t)(a1addx == 0 ? 64 >> a1_pixsize
+                     : a1addx == 2 ? 0 : a1xsign ? -1 : 1);
+               a1.dy = (uint16_t)(!a1addy ? 0 : a1ysign ? -1 : 1);
+               if (a1addx == 0)
+                  a1.andx = (uint16_t)~((64 >> a1_pixsize) - 1);
+            }
+            a2.dx = (uint16_t)(a2addx == 0 ? 64 >> a2_pixsize
+                  : a2addx == 2 ? 0 : a2xsign ? -1 : 1);
+            a2.dy = (uint16_t)(!a2addy ? 0 : a2ysign ? -1 : 1);
+            if (a2addx == 0)
+               a2.andx = (uint16_t)~((64 >> a2_pixsize) - 1);
+
+            l.src = dsta2 ? a1 : a2;
+            l.dst = dsta2 ? a2 : a1;
+            l.srcd1 = srcd1;
+            l.srcd2 = srcd2;
+            l.dstd = dstd;
+            l.patd = patd;
+            l.srcz1 = srcz1;
+            l.srcz2 = srcz2;
+            l.dstz = dstz;
+            l.iinc = iinc;
+            l.zinc = zinc;
+            l.icount = icount;
+            l.win_x = a1_win_x;
+            l.win_y = a1_win_y;
+            l.ps = pixsize;
+            l.lfu = lfufunc;
+            l.zmode = zmode;
+            l.srcshift = srcshift;
+            l.srcen = srcen;
+            l.srcenx = srcenx;
+            l.dsten = dsten;
+            l.dstenz = dstenz;
+            l.dstwrz = dstwrz;
+            l.gourd = gourd;
+            l.gourz = gourz;
+            l.topben = topben;
+            l.patdsel = patdsel;
+            l.cmpdst = cmpdst;
+            l.dcompen = dcompen;
+            l.bkgwren = bkgwren;
+            l.srcshade = srcshade;
+            l.clip = (uint8_t)(!clip_a1 ? 0 : dsta2 ? 2 : 1);
+
+            bd_run(&l, phrase_mode);
+
+            a1 = dsta2 ? l.src : l.dst;
+            a2 = dsta2 ? l.dst : l.src;
+            a1_x = (int16_t)a1.x;
+            a1_y = (int16_t)a1.y;
+            if (a1addx == 3)
+            {
+               a1_frac_x = a1.fx;
+               a1_frac_y = a1.fy;
+            }
+            a2_x = (int16_t)a2.x;
+            a2_y = (int16_t)a2.y;
+            srcd1 = l.srcd1;
+            srcd2 = l.srcd2;
+            dstd = l.dstd;
+            patd = l.patd;
+            srcz1 = l.srcz1;
+            srcz2 = l.srcz2;
+            dstz = l.dstz;
+            goto fc_inner_done;
          }
 
          /*=================================================================
@@ -3559,6 +3686,12 @@ A2ptrldi	:= NAN2 (a2ptrldi, a2update\, a2pldt);*/
                 * here, AFTER inner0, so it changes no write mask; the
                 * idle_inner test above ends the step after its Z write. */
                if (never_ends && ++stuck_writes >= stuck_limit)
+                  stuck_done = true;
+               /* The check looks at the first line only; a later one can
+                * start phrase aligned and get stuck just the same.  Lines
+                * that do end take one write each here. */
+               else if (!never_ends && phrase_mode && pixsize < 3
+                     && ++stuck_writes >= 0x20000u)
                   stuck_done = true;
                // X/Y stepping is also done here, I think...No. It's done when a1_add or a2_add is asserted...
 

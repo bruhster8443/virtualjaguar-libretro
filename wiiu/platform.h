@@ -22,7 +22,6 @@ void        plat_home_overlay(int enabled);    /* system HOME Menu on/off */
 void        plat_quit_to_system(void);         /* SDL_QUIT follows */
 const char *plat_rom_dir(void);
 const char *plat_data_dir(void);
-TTF_Font   *plat_open_font(int size);
 /* Can the app run code it generates?  1 yes, 0 no.  Details go to the log. */
 int         plat_test_codegen(void);
 /* Lends the core that memory for its JIT, or takes it away. */

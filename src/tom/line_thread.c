@@ -7,7 +7,10 @@
 #include "tom.h"
 
 #define RING_WORDS   0x10000u       /* a power of two */
-#define LINE_BASE    0x1800         /* in tomRam8 */
+/* The line buffer starts at 0x1800 in tomRam8.  A sprite hanging off its left
+ * edge writes up to a phrase (64 pixels) before that, so keep those too. */
+#define LINE_BASE    0x1700
+#define LINE_LEFT    0x80
 #define LINE_PIXELS  0x800
 #define SPINS        20000          /* before the thread goes to sleep */
 
@@ -52,14 +55,15 @@ static struct LineThreadStats lt_stats;
 static uint32_t lt_rest;            /* lines to leave alone after a take-back */
 
 /* The thread's own line buffer and palette. */
-static uint16_t lt_line[LINE_PIXELS];
+static uint16_t lt_line[LINE_LEFT + LINE_PIXELS];
+static uint32_t lt_trouble;         /* grows with take-backs, falls with lines */
 static uint16_t lt_clut[256];
 
 /* ---- the drawing thread ------------------------------------------------- */
 
 static void draw_output(const struct LineOutput *o)
 {
-   const uint16_t *src = lt_line + (o->src >> 1);
+   const uint16_t *src = lt_line + LINE_LEFT + (o->src >> 1);
    const uint32_t *table = o->table;
    uint32_t *dst = o->row;
    uint32_t n, s;
@@ -89,14 +93,14 @@ static void draw_output(const struct LineOutput *o)
       o->row[n] = o->border;
 }
 
-static void draw(const uint32_t *cmd)
+static void draw(const struct LineThreadOS *os, const uint32_t *cmd)
 {
    uint32_t i;
    switch (cmd[0] & 0xFF)
    {
       case CMD_CLEAR:
       {
-         uint32_t *pair = (uint32_t *)lt_line;
+         uint32_t *pair = (uint32_t *)(lt_line + LINE_LEFT);
          for (i = 0; i < 720 / 2; i++)
             pair[i] = cmd[1];
          break;
@@ -108,7 +112,7 @@ static void draw(const uint32_t *cmd)
       {
          struct Bitmap b;
          memcpy(&b, cmd + 1, sizeof(b));
-         OPLineDraw(lt_line + b.first, b.delta,
+         OPLineDraw(lt_line + LINE_LEFT + b.first, b.delta,
                (const uint8_t *)(cmd + 1 + BITMAP_WORDS), 8, b.phrases, b.count,
                b.pix, b.rem, b.hscale, lt_clut + b.index, b.depth, b.trans != 0,
                b.rmw != 0);
@@ -119,6 +123,9 @@ static void draw(const uint32_t *cmd)
          struct LineOutput o;
          memcpy(&o, cmd + 1, sizeof(o));
          draw_output(&o);
+         if (os->clean)
+            os->clean(o.row, (uint32_t)((o.fill_to > o.left + o.width
+                        ? o.fill_to : o.left + o.width) * 4));
          break;
       }
       default:
@@ -153,7 +160,7 @@ void LineThreadMain(void)
       {
          const uint32_t *cmd = &lt_ring[tail & (RING_WORDS - 1)];
          uint32_t words = cmd[0] >> 8;
-         draw(cmd);
+         draw(os, cmd);
          BARRIER();
          lt_tail = tail + words;
       }
@@ -227,7 +234,7 @@ void LineThreadFlush(void)
    BARRIER();
 }
 
-void LineThreadTakeBack(void)
+void LineThreadTakeBackFor(int why)
 {
    if (!lineThreadHasLine)
       return;
@@ -235,9 +242,19 @@ void LineThreadTakeBack(void)
    memcpy(tomRam8 + LINE_BASE, lt_line, sizeof(lt_line));
    lineThreadHasLine = 0;
    lineThreadDrawing = 0;
-   lt_rest = 64;                    /* what needed it may well need it again */
+   /* Once in a while costs next to nothing.  If line after line needs it,
+    * leave it to the emulating thread for a stretch. */
+   lt_trouble += 4;
+   if (lt_trouble > 40)
+   {
+      lt_trouble = 40;
+      lt_rest    = 64;
+   }
    lt_stats.taken_back++;
+   lt_stats.why[why]++;
 }
+
+void LineThreadTakeBack(void) { LineThreadTakeBackFor(LINE_GUEST); }
 
 bool LineThreadBeginLine(void)
 {
@@ -274,7 +291,7 @@ bool LineThreadBitmap(int32_t first, int32_t last, int delta,
    struct Bitmap b;
    uint32_t *cmd, i;
 
-   if (first < 0 || first >= LINE_PIXELS || last < 0 || last >= LINE_PIXELS)
+   if (first < -LINE_LEFT || first >= LINE_PIXELS || last < -LINE_LEFT || last >= LINE_PIXELS)
       return false;
    if (hscale)
    {
@@ -319,6 +336,8 @@ bool LineThreadOutput(const struct LineOutput *out)
       return false;
    memcpy(queue(CMD_OUTPUT, OUTPUT_WORDS), out, sizeof(*out));
    publish();
+   if (lt_trouble)
+      lt_trouble--;
    return true;
 }
 
@@ -326,7 +345,7 @@ void LineThreadStart(const struct LineThreadOS *os)
 {
    lt_stop = lt_asleep = lt_dead = 0;
    lt_head = lt_tail = lt_next = lt_seen = 0;
-   lt_rest = 0;
+   lt_rest = lt_trouble = 0;
    lineThreadHasLine = lineThreadDrawing = 0;
    memset(&lt_stats, 0, sizeof(lt_stats));
    BARRIER();

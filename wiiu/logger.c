@@ -272,12 +272,16 @@ static void report(Uint64 now)
       struct LineThreadStats lines;
       LineThreadGetStats(&lines);
       log_line("picture: copy %.2f ms | second core: %u lines per frame, "
-               "waited for it %.2f ms, taken back %u, full %u",
+               "waited for it %.2f ms, full %u | handed back per frame: program %u, "
+               "sprite kind %u, source %u, place %u",
                ms(sum_upload) / frames,
                (lines.lines - last_lines.lines) / frames,
                ms(lines.wait_ticks - last_lines.wait_ticks) / frames,
-               lines.taken_back - last_lines.taken_back,
-               lines.full - last_lines.full);
+               lines.full - last_lines.full,
+               (lines.why[LINE_GUEST] - last_lines.why[LINE_GUEST]) / frames,
+               (lines.why[LINE_KIND] - last_lines.why[LINE_KIND]) / frames,
+               (lines.why[LINE_SOURCE] - last_lines.why[LINE_SOURCE]) / frames,
+               (lines.why[LINE_PLACE] - last_lines.why[LINE_PLACE]) / frames);
       last_lines = lines;
    }
    log_line("audio: queued %u..%u bytes, ran dry %u times, dropped %u blocks",

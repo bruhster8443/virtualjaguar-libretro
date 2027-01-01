@@ -1452,7 +1452,7 @@ void OPProcessFixedBitmap(uint64_t p0, uint64_t p1, bool render)
                   flagREFLECT ? -1 : 1, source, pitch, iwidth, 0, skip, 0, 0,
                   index & op_index_mask[depth], depth, flagTRANS, flagRMW))
          return;
-      LineThreadTakeBack();
+      LineThreadTakeBackFor(source ? LINE_PLACE : LINE_SOURCE);
       if (flagRMW)
          source = NULL;
       if (source && first >= 0 && first < TOM_RAM_BYTES / 2
@@ -1478,7 +1478,8 @@ void OPProcessFixedBitmap(uint64_t p0, uint64_t p1, bool render)
    // And it seems that this is wrong, index == 0 is transparent apparently... :-/
    //#define OP_USES_PALETTE_ZERO
 
-   LineThreadTakeBack();
+   LineThreadTakeBackFor(iwidth - 1 < 1024 && op_fast_allowed(depth, flagRMW)
+         ? LINE_SOURCE : LINE_KIND);
    if (depth == 0)									// 1 BPP
    {
       int i;
@@ -2090,7 +2091,7 @@ void OPProcessScaledBitmap(uint64_t p0, uint64_t p1, uint64_t p2, bool render)
                   hscale, index & op_index_mask[depth], depth, flagTRANS,
                   flagRMW))
             return;
-         LineThreadTakeBack();
+         LineThreadTakeBackFor(LINE_PLACE);
       }
       if (source)
          op_fast_scaled_line((uint16_t *)currentLineBuffer,
@@ -2110,7 +2111,8 @@ void OPProcessScaledBitmap(uint64_t p0, uint64_t p1, uint64_t p2, bool render)
    // anyway.
    // This seems to be the case (at least according to the Midsummer docs)...!
 
-   LineThreadTakeBack();
+   LineThreadTakeBackFor(iwidth - 1 < 1024 && op_fast_allowed(depth, flagRMW)
+         ? LINE_SOURCE : LINE_KIND);
    if (depth == 0)									// 1 BPP
    {
       // The LSB of flags is OPFLAG_REFLECT, so sign extend it and or 2 into it.

@@ -145,6 +145,12 @@ int videoWidth               = 0;
 int videoHeight              = 0;
 uint32_t *videoBuffer        = NULL;
 int game_width               = 0;
+/* Rows in videoBuffer are a multiple of this many pixels apart. */
+#ifndef VIDEO_PITCH_ALIGN
+#define VIDEO_PITCH_ALIGN 1
+#endif
+#define VIDEO_PITCH(width) \
+   (((width) + VIDEO_PITCH_ALIGN - 1) / VIDEO_PITCH_ALIGN * VIDEO_PITCH_ALIGN)
 int game_height              = 0;
 
 /* Actual videoBuffer allocation in pixels.  VIDEO_BUFFER_PIXELS scaled by
@@ -7990,7 +7996,7 @@ bool retro_load_game(const struct retro_game_info *info)
    }
    stage_cart_boot_rom();
 
-   JaguarSetScreenPitch(videoWidth * shadowHiresN);
+   JaguarSetScreenPitch(VIDEO_PITCH(videoWidth * shadowHiresN));
    JaguarSetScreenBuffer(videoBuffer);
 
    /* Seed the framebuffer.  See video_buffer_blank() for why opaque black
@@ -8964,7 +8970,11 @@ void retro_run(void)
       videoWidth = tomWidth, videoHeight = tomHeight;
       game_width = tomWidth * shadowHiresN, game_height = tomHeight * shadowHiresN;
 
-      JaguarSetScreenPitch(game_width);
+      JaguarSetScreenPitch(VIDEO_PITCH(game_width));
+#if VIDEO_PITCH_ALIGN > 1
+      /* Nothing draws between the rows; no leftovers there. */
+      memset(videoBuffer, 0, video_buffer_alloc_pixels * sizeof(uint32_t));
+#endif
 
       retro_get_system_av_info(&g_av_info);
       environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g_av_info);
@@ -9284,7 +9294,7 @@ void retro_run(void)
          uint32_t col;
          for (row = written * hires_n; row < (uint32_t)game_height; row++)
          {
-            uint32_t *line = videoBuffer + (row * (uint32_t)game_width);
+            uint32_t *line = videoBuffer + (row * (uint32_t)VIDEO_PITCH(game_width));
             for (col = 0; col < (uint32_t)game_width; col++)
                line[col] = 0xFF000000;
          }
@@ -9342,7 +9352,7 @@ void retro_run(void)
     * discarding that video, and it keeps receiving videoBuffer exactly as
     * it always has. */
    video_cb(frameskip_this_frame ? NULL : videoBuffer,
-         game_width, game_height, game_width << 2);
+         game_width, game_height, VIDEO_PITCH(game_width) << 2);
 
 #ifdef DEBUG_PRESENTATION
    if (dbg_frame_counter < 5

@@ -1,5 +1,8 @@
 /* Virtual Jaguar for Wii U: a small frontend around the libretro core. */
+#include "covers.h"
+#include "games_db.h"
 #include "platform.h"
+#include "ui.h"
 #include "libretro.h"
 #include "logger.h"
 
@@ -11,25 +14,34 @@
 #include <strings.h>
 #include <sys/stat.h>
 
+#define VERSION      "v0.6.0"
 #define SCREEN_W     1280
 #define SCREEN_H     720
 #define MAX_GAMES    512
-#define ROW_X        18
-#define ROW_Y        16
-#define ROW_H        76
-#define ROW_STEP     91
-#define ROWS_VISIBLE 7
+#define KEPT_COVERS  16
 
-enum { STATE_LIST, STATE_GAME, STATE_PAUSE, STATE_QUITTING };
+/* Positions are those of the 1401x790 drawings this was designed on. */
+#define X(v)         (((v) * SCREEN_W + 700) / 1401)
+#define Y(v)         (((v) * SCREEN_H + 395) / 790)
+#define ROW_STEP     Y(80)
+#define ROWS_VISIBLE 8
+
+enum { STATE_DISPLAY, STATE_LIST, STATE_GAME, STATE_PAUSE, STATE_QUITTING };
 
 static SDL_Renderer *renderer;
 static SDL_Texture *frame_texture;
 static SDL_AudioDeviceID audio_device;
-static TTF_Font *font;
 
 static char *games[MAX_GAMES];
+static char *labels[MAX_GAMES];       /* as the list shows them */
+static int display_choice;            /* 0 GamePad, 1 TV, 2 both */
+static int on_settings;               /* the list's Settings button */
+static int cover_asked = -1;          /* game last asked for */
+static struct { int game; SDL_Texture *texture; int w, h; Uint32 used; }
+   covers[KEPT_COVERS];
+static Uint32 cover_clock;
 static int game_count, selected, scroll_top, pause_choice;
-static int state = STATE_LIST;
+static int state = STATE_DISPLAY;
 static int core_loaded;
 static int texture_w, texture_h;
 static unsigned frame_w = 320, frame_h = 240;
@@ -71,11 +83,15 @@ static bool environment(unsigned cmd, void *data)
       case RETRO_ENVIRONMENT_GET_VARIABLE:
       {
          struct retro_variable *var = (struct retro_variable *)data;
-         /* The core's watchdog reads the whole picture every frame.  Every
-          * other option stays at its default. */
-         if (strcmp(var->key, "virtualjaguar_crash_detect"))
+         /* The core's watchdog reads the whole picture every frame, and its
+          * game database turns on double resolution for some games, which
+          * takes four times the work.  Everything else stays at its default. */
+         if (!strcmp(var->key, "virtualjaguar_crash_detect"))
+            var->value = "disabled";
+         else if (!strcmp(var->key, "virtualjaguar_enhancement_profile"))
+            var->value = "performance";
+         else
             return false;
-         var->value = "disabled";
          return true;
       }
       default:
@@ -91,11 +107,13 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
    log_video(w, h, !data);
    if (!data || !w || !h)
       return;
-   if ((int)w > texture_w || (int)h > texture_h)
+   /* The copy is done by DMA only if the texture's rows are exactly as far
+    * apart as the core's, which a multiple of 64 pixels makes them. */
+   if ((int)(pitch / 4) != texture_w || (int)h > texture_h)
    {
       if (frame_texture)
          SDL_DestroyTexture(frame_texture);
-      texture_w = (int)w > texture_w ? (int)w : texture_w;
+      texture_w = (int)(pitch / 4);
       texture_h = (int)h > texture_h ? (int)h : texture_h;
       frame_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
             SDL_TEXTUREACCESS_STREAMING, texture_w, texture_h);
@@ -106,7 +124,7 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
    frame_h = h;
    rect.x = 0;
    rect.y = 0;
-   rect.w = (int)w;
+   rect.w = (int)(pitch / 4);
    rect.h = (int)h;
    start = SDL_GetPerformanceCounter();
    SDL_UpdateTexture(frame_texture, &rect, data, (int)pitch);
@@ -204,6 +222,37 @@ static int by_name(const void *a, const void *b)
    return strcasecmp(*(char *const *)a, *(char *const *)b);
 }
 
+/* Without the extension and, if `brief`, without "(World)" and the like. */
+static char *label_of(const char *file_name, int brief)
+{
+   char *label = strdup(file_name), *end;
+   if ((end = strrchr(label, '.')))
+      *end = '\0';
+   if (brief && ((end = strstr(label, " (")) || (end = strstr(label, " ["))))
+      *end = '\0';
+   return label;
+}
+
+/* Brief ones, except where two games would look the same. */
+static void make_labels(void)
+{
+   static char same[MAX_GAMES];
+   int i, j;
+
+   for (i = 0; i < game_count; i++)
+      labels[i] = label_of(games[i], 1);
+   for (i = 0; i < game_count; i++)
+      for (j = 0; j < i; j++)
+         if (!strcasecmp(labels[i], labels[j]))
+            same[i] = same[j] = 1;
+   for (i = 0; i < game_count; i++)
+      if (same[i])
+      {
+         free(labels[i]);
+         labels[i] = label_of(games[i], 0);
+      }
+}
+
 static void scan_games(void)
 {
    DIR *dir = opendir(plat_rom_dir());
@@ -233,6 +282,7 @@ static void scan_games(void)
       free(track[i]);
    game_count = kept;
    qsort(games, game_count, sizeof(games[0]), by_name);
+   make_labels();
 }
 
 static void write_save(void)
@@ -466,91 +516,233 @@ static void test_cores(const char *cache)
    plat_test_cores();
 }
 
-/* ---- drawing ----------------------------------------------------------- */
+/* ---- covers ------------------------------------------------------------ */
 
-static void fill(int x, int y, int w, int h, int grey, int alpha)
+/* Its place in covers[], or -1 while it is not there. */
+static int cover_of(int game)
 {
-   SDL_Rect r;
-   r.x = x;
-   r.y = y;
-   r.w = w;
-   r.h = h;
-   SDL_SetRenderDrawColor(renderer, grey, grey, grey, alpha);
-   SDL_RenderFillRect(renderer, &r);
+   int i;
+   for (i = 0; i < KEPT_COVERS; i++)
+      if (covers[i].used && covers[i].game == game)
+      {
+         covers[i].used = ++cover_clock;
+         return i;
+      }
+   return -1;
 }
 
-/* Text centred on (cx, cy), cut off at max_w. */
-static void text(const char *str, int cx, int cy, int max_w)
+static void forget_covers(void)
 {
-   SDL_Color black = { 0, 0, 0, 255 };
-   SDL_Surface *surface;
-   SDL_Texture *texture;
-   SDL_Rect src, dst;
+   int i;
+   for (i = 0; i < KEPT_COVERS; i++)
+      if (covers[i].texture)
+         SDL_DestroyTexture(covers[i].texture);
+   memset(covers, 0, sizeof(covers));
+   cover_asked = -1;
+}
 
-   if (!font || !str[0] || !(surface = TTF_RenderUTF8_Blended(font, str, black)))
-      return;
-   src.x = 0;
-   src.y = 0;
-   src.w = surface->w > max_w ? max_w : surface->w;
-   src.h = surface->h;
-   dst.w = src.w;
-   dst.h = src.h;
-   dst.x = cx - dst.w / 2;
-   dst.y = cy - dst.h / 2;
-   texture = SDL_CreateTextureFromSurface(renderer, surface);
-   SDL_FreeSurface(surface);
-   if (texture)
+static void update_covers(void)
+{
+   cover_t fresh;
+
+   if (covers_poll(&fresh))
    {
-      SDL_RenderCopy(renderer, texture, &src, &dst);
-      SDL_DestroyTexture(texture);
+      int i, oldest = 0;
+      for (i = 0; i < KEPT_COVERS; i++)
+         if (covers[i].used < covers[oldest].used)
+            oldest = i;
+      if (fresh.note[0])
+         log_line("%s: %s", labels[fresh.game], fresh.note);
+      if (covers[oldest].texture)
+         SDL_DestroyTexture(covers[oldest].texture);
+      covers[oldest].texture = NULL;
+      covers[oldest].game = fresh.game;
+      covers[oldest].used = ++cover_clock;
+      if (fresh.pixels)
+      {
+         SDL_Texture *t = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+               SDL_TEXTUREACCESS_STATIC, fresh.w, fresh.h);
+         if (t)
+         {
+            if (fresh.w > 64 && fresh.h > 64)
+               ui_round_picture(fresh.pixels, fresh.w, fresh.h, X(16));
+            SDL_UpdateTexture(t, NULL, fresh.pixels, fresh.w * 4);
+            SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+         }
+         covers[oldest].texture = t;
+         covers[oldest].w = fresh.w;
+         covers[oldest].h = fresh.h;
+         free(fresh.pixels);
+      }
+   }
+   if (game_count && selected != cover_asked && cover_of(selected) < 0)
+   {
+      const struct game_info *info = games_db_find(games[selected]);
+      covers_want(selected, games[selected], info ? info->art : NULL);
+      cover_asked = selected;
    }
 }
 
-static void row(const char *label, int y, int x, int w, int highlighted)
+/* ---- drawing ----------------------------------------------------------- */
+
+/* A red button; the chosen one is a little larger, with a bright edge. */
+static void button(const char *label, int x, int y, int w, int h, int radius,
+                   int chosen)
 {
-   if (highlighted)
-      fill(x - 4, y - 4, w + 8, ROW_H + 8, 0x33, 255);
-   fill(x, y, w, ROW_H, 0x99, 255);
-   text(label, x + w / 2, y + ROW_H / 2, w - 24);
+   if (chosen)
+   {
+      ui_round(x - 3, y - 3, w + 6, h + 6, radius + 3, UI_BRIGHT);
+      ui_round(x + 2, y + 2, w - 4, h - 4, radius - 2, UI_RED);
+   }
+   else
+      ui_round(x, y, w, h, radius, UI_RED);
+   ui_text(label, TEXT_LARGE, x + w / 2, y + h / 2, w - 20, UI_WHITE);
+}
+
+/* ---- "Display Options", at every start ---- */
+
+static void draw_gamepad(int x, int y, int w, int h, int radius, int stick)
+{
+   ui_round(x, y, w, h, radius, UI_RED);
+   ui_box(x + w * 73 / 343, y + h * 34 / 180, w * 197 / 343, h * 111 / 180,
+          UI_DARK_RED, 255);
+   ui_disc(x + w * 38 / 343, y + h * 41 / 180, stick, UI_DARK_RED);
+   ui_disc(x + w * 305 / 343, y + h * 41 / 180, stick, UI_DARK_RED);
+}
+
+static void draw_tv(int x, int y)
+{
+   ui_round(x + X(104), y + Y(205), X(137), Y(44), Y(17), UI_RED);
+   ui_round(x, y, X(343), Y(219), X(30), UI_RED);
+   ui_box(x + X(27), y + Y(28), X(289), Y(163), UI_DARK_RED, 255);
+}
+
+static void draw_display_options(void)
+{
+   static const char *const title[3] = { "Wii U Gamepad", "TV", "TV + Gamepad" };
+   static const int left[3] = { 38, 495, 951 };
+   int i;
+
+   ui_clear(UI_BACK);
+   ui_text("Display Options:", TEXT_LARGE, SCREEN_W / 2, Y(40), SCREEN_W,
+           UI_WHITE);
+   for (i = 0; i < 3; i++)
+   {
+      int x = X(left[i]), y = Y(87), w = X(408), h = Y(686);
+      if (i == display_choice)
+         ui_round(x - 5, y - 5, w + 10, h + 10, X(45) + 5, UI_BRIGHT);
+      ui_round(x, y, w, h, X(45), UI_PANEL);
+      ui_text(title[i], TEXT_LARGE, x + w / 2, Y(143), w - 10, UI_WHITE);
+   }
+   draw_gamepad(X(71), Y(306), X(343), Y(179), X(45), X(20));
+   draw_tv(X(528), Y(286));
+   draw_tv(X(996), Y(286));
+   ui_round(X(970), Y(436), X(217), Y(115), X(27), UI_BLACK);
+   draw_gamepad(X(973), Y(439), X(211), Y(109), X(25), X(12));
+}
+
+static void update_display_options(uint32_t pressed)
+{
+   static const char *const name[3] = { "GamePad", "TV", "TV and GamePad" };
+   if (pressed & PAD_LEFT)
+      display_choice = (display_choice + 2) % 3;
+   if (pressed & PAD_RIGHT)
+      display_choice = (display_choice + 1) % 3;
+   if (pressed & PAD_A)
+   {
+      /* Every choice shows the same on both screens for now. */
+      log_line("display option: %s", name[display_choice]);
+      state = STATE_LIST;
+   }
+}
+
+/* ---- the game list ---- */
+
+static void draw_cover(int x, int y, int w, int h)
+{
+   int i = cover_of(selected);
+   SDL_Rect to;
+
+   if (i >= 0 && covers[i].texture)
+   {
+      to.w = covers[i].w;
+      to.h = covers[i].h;
+      to.x = x + (w - to.w) / 2;
+      to.y = y + (h - to.h) / 2;
+      SDL_RenderCopy(renderer, covers[i].texture, NULL, &to);
+      return;
+   }
+   ui_round(x, y, w, h, X(16), UI_WHITE);
+   ui_text_block(i < 0 ? "Looking for the cover" : "No cover",
+                 TEXT_SMALL, x + w / 2, y + h / 2, w - 24, 4, 24, UI_BLACK);
+}
+
+static void draw_info(int x, int y, int w, int h)
+{
+   const struct game_info *info = games_db_find(games[selected]);
+   char line[64];
+   int lines;
+
+   ui_round(x, y, w, h, X(24), UI_RED);
+   lines = ui_text_block(info ? info->title : labels[selected], TEXT_SMALL,
+                         x + w / 2, y + 36, w - 20, 3, 20, UI_WHITE);
+   ui_text_block(info ? info->about : "No description for this game.",
+                 TEXT_SMALL, x + w / 2, y + 156 + (lines > 2 ? 10 : 0), w - 20,
+                 7, 24, UI_WHITE);
+   snprintf(line, sizeof(line), "Type: %s",
+            is_disc(games[selected]) ? "Jaguar CD" : "Jag. Cart");
+   ui_text_left(line, TEXT_SMALL, x + 12, y + h - 82, UI_WHITE);
+   snprintf(line, sizeof(line), "Genre: %s", info ? info->genre : "Unknown");
+   ui_text_left(line, TEXT_SMALL, x + 12, y + h - 56, UI_WHITE);
+   /* "Prototype" and "Homebrew" have no date, and would not fit after it. */
+   if (info && (info->year[0] < '0' || info->year[0] > '9'))
+      snprintf(line, sizeof(line), "Release: %s", info->year);
+   else
+      snprintf(line, sizeof(line), "Release Date: %s",
+               info ? info->year : "?");
+   ui_text_left(line, TEXT_SMALL, x + 12, y + h - 30, UI_WHITE);
 }
 
 static void draw_list(void)
 {
-   int i;
+   int i, panel_y = Y(90), panel_h = Y(685);
 
-   SDL_SetRenderDrawColor(renderer, 0xCC, 0xCC, 0xCC, 255);
-   SDL_RenderClear(renderer);
+   ui_clear(UI_BACK);
+   ui_box(0, 0, SCREEN_W, Y(70), UI_RED, 255);
+   ui_text_left("Virtual Jaguar U", TEXT_LARGE, X(12), Y(32), UI_WHITE);
+   ui_text_left(VERSION, TEXT_LARGE,
+                SCREEN_W - X(12) - (int)strlen(VERSION) * TEXT_LARGE, Y(32),
+                UI_WHITE);
+   ui_round(X(15), panel_y, X(677), panel_h, X(54), UI_PANEL);
+   ui_round(X(709), panel_y, X(677), panel_h, X(54), UI_PANEL);
 
    if (!game_count)
    {
-      text("No games found", SCREEN_W / 2, 320, SCREEN_W - 40);
-      text("Put them in sd:/roms/jaguar/", SCREEN_W / 2, 370, SCREEN_W - 40);
+      ui_text("No games found", TEXT_LARGE, X(353), Y(390), X(640), UI_WHITE);
+      ui_text("Put them in sd:/roms/jaguar", TEXT_SMALL, X(353), Y(430),
+              X(640), UI_WHITE);
    }
    for (i = scroll_top; i < game_count && i < scroll_top + ROWS_VISIBLE; i++)
-   {
-      char label[512];
-      char *dot;
-
-      snprintf(label, sizeof(label), "%s", games[i]);
-      if ((dot = strrchr(label, '.')))
-         *dot = '\0';
-      row(label, ROW_Y + (i - scroll_top) * ROW_STEP, ROW_X,
-          SCREEN_W - ROW_X * 2, i == selected);
-   }
+      button(labels[i], X(35), Y(103) + (i - scroll_top) * ROW_STEP, X(637),
+             Y(68), X(18), i == selected && !on_settings);
    if (game_count > ROWS_VISIBLE)
    {
-      int track = SCREEN_H - ROW_Y * 2;
+      int top = Y(103), track = ROW_STEP * ROWS_VISIBLE - Y(12);
       int thumb = track * ROWS_VISIBLE / game_count;
       if (thumb < 24)
          thumb = 24;
-      fill(SCREEN_W - 11, ROW_Y + (track - thumb) * scroll_top /
-           (game_count - ROWS_VISIBLE), 6, thumb, 0x66, 255);
+      ui_round(X(679), top + (track - thumb) * scroll_top /
+               (game_count - ROWS_VISIBLE), 6, thumb, 3, UI_RED);
+   }
+   if (game_count)
+   {
+      draw_cover(X(752), Y(126), X(246), Y(383));
+      draw_info(X(1018), Y(126), X(344), Y(383));
    }
    if (message[0])
-   {
-      fill(0, SCREEN_H - 52, SCREEN_W, 52, 0xEE, 255);
-      text(message, SCREEN_W / 2, SCREEN_H - 26, SCREEN_W - 40);
-   }
+      ui_text_block(message, TEXT_SMALL, X(1047), Y(612), X(620), 3, 24,
+                    UI_WHITE);
+   button("Settings", X(887), Y(714), X(321), Y(50), X(14), on_settings);
 }
 
 static void draw_game(void)
@@ -581,13 +773,14 @@ static void draw_pause(void)
    int i;
 
    draw_game();
-   fill(0, 0, SCREEN_W, SCREEN_H, 0, 150);
-   fill(300, 150, 680, 420, 0xCC, 255);
+   ui_box(0, 0, SCREEN_W, SCREEN_H, UI_BLACK, 150);
+   ui_round(340, 190, 600, 340, 48, UI_PANEL);
    for (i = 0; i < 3; i++)
-      row(label[i], 176 + i * ROW_STEP, 326, 628, i == pause_choice);
+      button(label[i], 370, 220 + i * ROW_STEP, 540, Y(68), X(18),
+             i == pause_choice);
    snprintf(speed, sizeof(speed), "Speed: %.1f of %.0f FPS", measured_fps,
             core_fps);
-   text(speed, SCREEN_W / 2, 520, 628);
+   ui_text(speed, TEXT_SMALL, SCREEN_W / 2, 480, 560, UI_WHITE);
 }
 
 /* ---- input ------------------------------------------------------------- */
@@ -614,28 +807,41 @@ static uint32_t pressed_buttons(void)
 
 static void update_list(uint32_t pressed)
 {
+   if (pressed)
+      message[0] = '\0';
+   if (pressed & (PAD_LEFT | PAD_RIGHT))
+      on_settings = (pressed & PAD_RIGHT) != 0;
+   if (on_settings)
+   {
+      if (pressed & PAD_A)
+         snprintf(message, sizeof(message),
+                  "Settings will come in the next version");
+      return;
+   }
    if (!game_count)
       return;
    if (pressed & PAD_UP)
       selected = (selected + game_count - 1) % game_count;
    if (pressed & PAD_DOWN)
       selected = (selected + 1) % game_count;
-   if (pressed & (PAD_UP | PAD_DOWN))
-      message[0] = '\0';
    if (selected < scroll_top)
       scroll_top = selected;
    if (selected >= scroll_top + ROWS_VISIBLE)
       scroll_top = selected - ROWS_VISIBLE + 1;
    if (pressed & PAD_A)
    {
-      message[0] = '\0';
+      covers_pause(1);
       if (start_game(games[selected]))
       {
          state = STATE_GAME;
          plat_home_overlay(0);
       }
       else
+      {
+         covers_pause(0);
+         cover_asked = -1;
          snprintf(message, sizeof(message), "Could not load that game");
+      }
    }
 }
 
@@ -654,6 +860,8 @@ static void update_pause(uint32_t pressed)
       else if (pause_choice == 1)
       {
          stop_game();
+         covers_pause(0);
+         cover_asked = -1;
          state = STATE_LIST;
          plat_home_overlay(1);
          return;
@@ -706,7 +914,7 @@ int main(int argc, char **argv)
 {
    SDL_Window *window;
    SDL_AudioSpec want;
-   char cache_dir[1024];
+   char cache_dir[1024], covers_dir[1024];
    int running = 1, foreground = 1;
    int frames = 0, i;
    Uint64 frequency, next_frame, fps_start;
@@ -729,8 +937,7 @@ int main(int argc, char **argv)
    }
    SDL_RenderSetLogicalSize(renderer, SCREEN_W, SCREEN_H);
    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-   font = plat_open_font(28);
-   if (!font)
+   if (!ui_start(renderer))
       log_line("no font: %s", TTF_GetError());
 
    memset(&want, 0, sizeof(want));
@@ -747,6 +954,9 @@ int main(int argc, char **argv)
    test_cores(cache_dir);
    scan_games();
    log_line("%d games in %s", game_count, plat_rom_dir());
+   snprintf(covers_dir, sizeof(covers_dir), "%s/covers", plat_data_dir());
+   mkdir(covers_dir, 0777);
+   covers_start(covers_dir, X(246), Y(383));
    plat_home_overlay(1);
 
    frequency = SDL_GetPerformanceFrequency();
@@ -788,7 +998,9 @@ int main(int argc, char **argv)
       if (state == STATE_GAME && pressed)
          log_line("buttons held 0x%05x", (unsigned)buttons);
 
-      if (state == STATE_LIST)
+      if (state == STATE_DISPLAY)
+         update_display_options(pressed);
+      else if (state == STATE_LIST)
          update_list(pressed);
       else if (state == STATE_PAUSE)
          update_pause(pressed);
@@ -826,8 +1038,13 @@ int main(int argc, char **argv)
       {
          if (state == STATE_PAUSE)
             draw_pause();
+         else if (state == STATE_DISPLAY)
+            draw_display_options();
          else
+         {
+            update_covers();
             draw_list();
+         }
          SDL_RenderPresent(renderer);
       }
 
@@ -854,14 +1071,18 @@ int main(int argc, char **argv)
    }
 
    stop_game();
+   covers_stop();
+   forget_covers();
    for (i = 0; i < game_count; i++)
+   {
       free(games[i]);
+      free(labels[i]);
+   }
    if (frame_texture)
       SDL_DestroyTexture(frame_texture);
    if (audio_device)
       SDL_CloseAudioDevice(audio_device);
-   if (font)
-      TTF_CloseFont(font);
+   ui_stop();
    SDL_DestroyRenderer(renderer);
    SDL_DestroyWindow(window);
    log_close();

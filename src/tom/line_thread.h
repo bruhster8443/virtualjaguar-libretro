@@ -28,13 +28,27 @@ struct LineThreadOS
 {
    void (*sleep)(void);        /* on the drawing thread: until the next wake */
    void (*wake)(void);         /* a wake with no sleeper must be remembered */
+   /* On the drawing thread, after each row: get it out of this core's cache,
+    * so that the picture can be read past it.  NULL if not needed. */
+   void (*clean)(const void *start, uint32_t bytes);
    uint32_t (*ticks)(void);    /* any clock, for LineThreadStats; may wrap */
+};
+
+/* Why the emulating thread had to take the line buffer back. */
+enum
+{
+   LINE_GUEST,                 /* the program or a mode looked at it */
+   LINE_KIND,                  /* a kind of sprite only the OP code draws */
+   LINE_SOURCE,                /* ...sprite data outside RAM and cartridge */
+   LINE_PLACE,                 /* ...too wide or too far out */
+   LINE_WHYS
 };
 
 struct LineThreadStats
 {
    uint32_t lines;             /* drawn by the thread */
    uint32_t taken_back;        /* line buffer handed back to the emulator */
+   uint32_t why[LINE_WHYS];
    uint32_t full;              /* waits because the queue was full */
    uint32_t wait_ticks;        /* the emulator waiting for the thread */
 };
@@ -71,6 +85,7 @@ struct LineOutput
 };
 bool LineThreadOutput(const struct LineOutput *out);
 void LineThreadTakeBack(void);
+void LineThreadTakeBackFor(int why);
 void LineThreadFlush(void);         /* until everything queued is drawn */
 
 #ifdef __cplusplus
