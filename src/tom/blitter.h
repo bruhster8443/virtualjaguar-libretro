@@ -46,6 +46,18 @@ size_t BlitterHungStateSave(uint8_t *buf);
 size_t BlitterHungStateLoad(const uint8_t *buf);
 void BlitterHungStateReset(void);
 
+/* Where the blitter's time goes, by kind of blit.  Counts only while a clock
+ * is set; any clock will do, it may wrap. */
+struct BlitKind
+{
+   uint32_t cmd, a1_flags, a2_flags;
+   uint32_t from, to;            /* top 12 bits of the last one's addresses */
+   uint32_t calls, pixels, ticks;
+};
+#define BLIT_KINDS 32
+extern uint32_t (*blitCensusClock)(void);
+extern struct BlitKind blitCensus[BLIT_KINDS];   /* clear it to start over */
+
 /* App debug interface (src/debug/vjdebug.c): a ring of the last
  * VJ_DBG_BLIT_LOG_SIZE blitter launches, recorded at the launch site in
  * blitter_mmio.c.  Off by default: blitDbgLogOn is the one global the launch

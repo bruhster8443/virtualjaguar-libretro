@@ -71,6 +71,7 @@ void GPUCPUINTCallback(void);
 void GPUResetStats(void);
 uint32_t GPUReadPC(void);
 int GPUIsRunning(void);
+uint8_t *GPULocalRAM(void);          /* $F03000, 4 KB */
 /* Copy the pipeline/stall diagnostic counters (risc_pipe_counters.h,
  * docs/risc-pipeline-counters.md).  Readable in every build. */
 void GPUGetPipeCounters(struct RiscPipeCounters *out);

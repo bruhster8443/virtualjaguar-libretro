@@ -15,6 +15,12 @@
 #ifndef BLITTER_DIRECT_H
 #define BLITTER_DIRECT_H
 
+#if defined(__GNUC__)
+#define BLITTER_NOINLINE __attribute__((noinline))
+#else
+#define BLITTER_NOINLINE
+#endif
+
 struct BdChannel
 {
    uint16_t x, y, fx, fy;        /* position and fraction */
@@ -40,6 +46,14 @@ struct BdLine
 };
 
 /* ---- memory ------------------------------------------------------------- */
+
+/* Set for each line: the cartridge, if reading it is all there is to it, and
+ * the GPU's local RAM. */
+static const uint8_t *bd_rom;
+static uint8_t *bd_gpu_ram;
+
+#define BD_IN_ROM(addr) ((addr) - 0x800000u < 0x5FFEF8u && bd_rom)
+#define BD_IN_GPU(addr) ((addr) - 0xF03000u < 0xFF9u)
 
 static BLITTER_ALWAYS_INLINE uint32_t bd_get32(const uint8_t *p)
 {
@@ -70,6 +84,12 @@ static BLITTER_ALWAYS_INLINE uint64_t bd_read_phrase(uint32_t addr)
    if (addr < 0x200000)
       return ((uint64_t)bd_get32(jaguarMainRAM + addr) << 32)
            | bd_get32(jaguarMainRAM + addr + 4);
+   if (BD_IN_ROM(addr) || BD_IN_GPU(addr))
+   {
+      const uint8_t *p = addr < 0xF00000 ? bd_rom + (addr - 0x800000)
+                                         : bd_gpu_ram + (addr & 0xFFF);
+      return ((uint64_t)bd_get32(p) << 32) | bd_get32(p + 4);
+   }
    return ((uint64_t)JaguarReadLong(addr, BLITTER) << 32)
         | JaguarReadLong(addr + 4, BLITTER);
 }
@@ -82,59 +102,93 @@ static BLITTER_ALWAYS_INLINE void bd_write_phrase(uint32_t addr, uint64_t v)
       bd_put32(jaguarMainRAM + addr + 4, (uint32_t)v);
       return;
    }
+   if (BD_IN_GPU(addr))
+   {
+      uint32_t off = addr & 0xFFF;
+      RISC_JIT_NOTE_WRITE(0, off, 4);
+      RISC_JIT_NOTE_WRITE(0, off + 4, 4);
+      bd_put32(bd_gpu_ram + off, (uint32_t)(v >> 32));
+      bd_put32(bd_gpu_ram + off + 4, (uint32_t)v);
+      return;
+   }
    JaguarWriteLong(addr, (uint32_t)(v >> 32), BLITTER);
    JaguarWriteLong(addr + 4, (uint32_t)v, BLITTER);
 }
 
-/* The model always reads eight bytes and keeps the first pixel.  Outside RAM
- * that can have effects, so do the same there. */
-static BLITTER_ALWAYS_INLINE uint32_t bd_read_pixel(uint32_t addr, int ps)
+static BLITTER_ALWAYS_INLINE uint32_t bd_get_pixel(const uint8_t *p, int ps)
 {
-   uint32_t v;
-   if (addr < 0x200000)
-   {
-      const uint8_t *p = jaguarMainRAM + addr;
-      if (ps == 3)
-         return p[0];
+   if (ps == 3)
+      return p[0];
 #ifdef MSB_FIRST
-      {
-         uint16_t w;
-         memcpy(&w, p, 2);
-         return w;
-      }
+   {
+      uint16_t w;
+      memcpy(&w, p, 2);
+      return w;
+   }
 #else
-      return ((uint32_t)p[0] << 8) | p[1];
+   return ((uint32_t)p[0] << 8) | p[1];
+#endif
+}
+
+static BLITTER_ALWAYS_INLINE void bd_put_pixel(uint8_t *p, uint32_t v, int ps)
+{
+   if (ps == 3)
+      p[0] = (uint8_t)v;
+   else
+   {
+#ifdef MSB_FIRST
+      uint16_t w = (uint16_t)v;
+      memcpy(p, &w, 2);
+#else
+      p[0] = (uint8_t)(v >> 8);
+      p[1] = (uint8_t)v;
 #endif
    }
+}
+
+/* The model always reads eight bytes and keeps the first pixel.  Where that
+ * can have effects, so do the same. */
+static BLITTER_NOINLINE uint32_t bd_read_pixel_far(uint32_t addr, int ps)
+{
+   uint32_t v;
+   if (BD_IN_GPU(addr))
+      return bd_get_pixel(bd_gpu_ram + (addr & 0xFFF), ps);
+   if (BD_IN_ROM(addr))
+      return bd_get_pixel(bd_rom + (addr - 0x800000), ps);
    v = JaguarReadLong(addr, BLITTER);
    if (addr < 0x800000 || addr >= 0xDFFF00)
       JaguarReadLong(addr + 4, BLITTER);
    return ps == 3 ? v >> 24 : v >> 16;
 }
 
-static BLITTER_ALWAYS_INLINE void bd_write_pixel(uint32_t addr, uint32_t v,
-      int ps)
+static BLITTER_ALWAYS_INLINE uint32_t bd_read_pixel(uint32_t addr, int ps)
 {
    if (addr < 0x200000)
+      return bd_get_pixel(jaguarMainRAM + addr, ps);
+   return bd_read_pixel_far(addr, ps);
+}
+
+static BLITTER_NOINLINE void bd_write_pixel_far(uint32_t addr, uint32_t v,
+      int ps)
+{
+   if (BD_IN_GPU(addr))
    {
-      uint8_t *p = jaguarMainRAM + addr;
-      if (ps == 3)
-         p[0] = (uint8_t)v;
-      else
-      {
-#ifdef MSB_FIRST
-         uint16_t w = (uint16_t)v;
-         memcpy(p, &w, 2);
-#else
-         p[0] = (uint8_t)(v >> 8);
-         p[1] = (uint8_t)v;
-#endif
-      }
+      RISC_JIT_NOTE_WRITE(0, addr & 0xFFF, ps == 3 ? 1 : 2);
+      bd_put_pixel(bd_gpu_ram + (addr & 0xFFF), v, ps);
    }
    else if (ps == 3)
       JaguarWriteByte(addr, (uint8_t)v, BLITTER);
    else
       JaguarWriteWord(addr, (uint16_t)v, BLITTER);
+}
+
+static BLITTER_ALWAYS_INLINE void bd_write_pixel(uint32_t addr, uint32_t v,
+      int ps)
+{
+   if (addr < 0x200000)
+      bd_put_pixel(jaguarMainRAM + addr, v, ps);
+   else
+      bd_write_pixel_far(addr, v, ps);
 }
 
 /* ---- addresses ---------------------------------------------------------- */
@@ -205,6 +259,7 @@ static BLITTER_ALWAYS_INLINE uint32_t bd_add_sat16(uint32_t a, uint32_t b,
    return q & 0xFFFF;
 }
 
+/* The carry from the fraction is lost when SRCSHADE uses the same adder. */
 static BLITTER_ALWAYS_INLINE uint32_t bd_gouraud(uint32_t pat, uint32_t inc,
       uint32_t carry, bool topben)
 {
@@ -223,7 +278,8 @@ static BLITTER_ALWAYS_INLINE bool bd_zstop(uint32_t s, uint32_t d, int zmode)
 
 /* ---- pixel mode --------------------------------------------------------- */
 
-/* `plain`: only source, LFU or pattern, shading and the colour comparator. */
+/* `plain`: only source, LFU or pattern, shading and the colour comparator.  Z
+ * may step along unused: games set GOURZ for SRCSHADE to work at all. */
 static BLITTER_ALWAYS_INLINE void bd_pixels(struct BdLine *line, const int ps,
       const bool plain, const bool copy)
 {
@@ -269,12 +325,12 @@ static BLITTER_ALWAYS_INLINE void bd_pixels(struct BdLine *line, const int ps,
          write_z = z;
          if (ps == 4 && l.zmode && bd_zstop(z, dstz, l.zmode))
             stop = true;
-         if (l.gourz)
-         {
-            uint32_t f = zfrac + (l.zinc & 0xFFFF);
-            zfrac = f & 0xFFFF;
-            z = bd_add_sat16(z, l.zinc >> 16, f >> 16);
-         }
+      }
+      if (l.gourz)
+      {
+         uint32_t f = zfrac + (l.zinc & 0xFFFF);
+         zfrac = f & 0xFFFF;
+         z = bd_add_sat16(z, l.zinc >> 16, f >> 16);
       }
       data = srcd;
       if (l.srcshade)
@@ -282,7 +338,7 @@ static BLITTER_ALWAYS_INLINE void bd_pixels(struct BdLine *line, const int ps,
       if (!plain && l.gourd)
       {
          uint32_t f = data + (l.iinc & 0xFFFF), before = pat;
-         pat  = bd_gouraud(pat, l.iinc >> 16, f >> 16, l.topben);
+         pat  = bd_gouraud(pat, l.iinc >> 16, l.srcshade ? 0 : f >> 16, l.topben);
          data = l.patdsel ? before : bd_lfu32(data, dstd, lfu);
          srcd = f & 0xFFFF;
       }
@@ -437,7 +493,7 @@ static BLITTER_ALWAYS_INLINE void bd_phrases(struct BdLine *line,
             uint32_t f = ((uint32_t)(srcd >> i) & 0xFFFF) + (l.iinc & 0xFFFF);
             fr |= (uint64_t)(f & 0xFFFF) << i;
             p  |= (uint64_t)bd_gouraud((uint32_t)(l.patd >> i) & 0xFFFF,
-                     l.iinc >> 16, f >> 16, l.topben) << i;
+                     l.iinc >> 16, l.srcshade ? 0 : f >> 16, l.topben) << i;
          }
          l.patd  = p;
          l.srcd1 = fr;
@@ -457,6 +513,8 @@ static void bd_run(struct BdLine *l, bool phrase_mode)
 {
    bool plain = !l->dstenz && !l->dstwrz && !l->gourd && !l->gourz
              && l->zmode == 0;
+   bd_rom     = JaguarCartReadsPlain() ? jaguarMainROM : NULL;
+   bd_gpu_ram = GPULocalRAM();
    if (phrase_mode)
    {
       if (plain)
@@ -465,7 +523,8 @@ static void bd_run(struct BdLine *l, bool phrase_mode)
          bd_phrases(l, false);
       return;
    }
-   plain = plain && l->srcen && !l->dsten;
+   plain = !l->dstenz && !l->dstwrz && !l->gourd && l->zmode == 0
+        && l->srcen && !l->dsten;
    if (l->ps == 3)
    {
       if (plain && l->lfu == 0x0C)

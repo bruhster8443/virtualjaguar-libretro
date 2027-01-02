@@ -2763,6 +2763,32 @@ static void dsp_idle_probe_abandon(uint32_t head, uint32_t jr)
 	idleProbeStage = 0;
 }
 
+static INLINE void dsp_rest_step(uint16_t op)
+{
+	dsp_opcode_first_parameter  = (op >> 5) & 0x1F;
+	dsp_opcode_second_parameter = op & 0x1F;
+	dsp_executeOpcode(op >> 10);
+	dsp_ldx_slot = NULL;
+}
+
+#define REST_NAME(x)   dsp_##x
+#define REST_BASE      DSP_WORK_RAM_BASE
+#define REST_SIZE      0x2000u
+#define REST_RAM       dsp_ram_8
+#define REST_PC        dsp_pc
+#define REST_REG       dsp_reg
+#define REST_ALT       dsp_alternate_reg
+#define REST_Z         dsp_flag_z
+#define REST_N         dsp_flag_n
+#define REST_C         dsp_flag_c
+#define REST_OPS       dsp_exec_opcode_count
+#define REST_ZERO      dsp_convert_zero
+#define REST_STEP(op)  dsp_rest_step(op)
+#define REST_CYCLES    dsp_opcode_cycles
+#define REST_OPERANDS  dsp_idle_operands
+#define REST_OP_FLAGS  dsp_pipe_flags
+#include "risc_rest.h"
+
 /* Called from DSPExec immediately after a taken backward/self `jr`, with
  * dsp_pc already at the loop head and the delay slot already executed.
  * Returns the (possibly advanced) cycle budget. */
@@ -2797,6 +2823,18 @@ static int32_t DSPIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 	{
 		dsp_idle_probe_abandon(head, jrAddr);
 		return cycles;
+	}
+
+	/* The loop recorded earlier, in the state it was recorded in. */
+	if (head == dsp_rest.head && dsp_rest.ready)
+	{
+		int32_t last, over;
+		if (dsp_rest_run(0, cycles, &last, &over))
+		{
+			dspExecRemaining = last;
+			idleProbeStage   = 0;
+			return over;
+		}
 	}
 
 	/* A different loop showed up mid-probe.  Only then -- calling this
@@ -2858,6 +2896,23 @@ static int32_t DSPIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 			cur = (dsp_reg == dsp_reg_bank_0) ? 0 : 32;
 			if (dsp_idle_check_body(delta, cur, 32 - cur))
 			{
+				/* Remember it, for the slices to come. */
+				if (cycles > cost)
+				{
+					int32_t last, over;
+					n = dsp_rest_record(head, jrAddr);
+					if (n)
+					{
+						idleProbeStage = 0;
+						cycles -= n;
+						if (cycles > 0 && dsp_rest_run(0, cycles, &last, &over))
+						{
+							dspExecRemaining = last;
+							return over;
+						}
+						return cycles;
+					}
+				}
 				n = (cycles / cost) - 1;
 				idleProbeStage = 0;
 				if (n <= 0)

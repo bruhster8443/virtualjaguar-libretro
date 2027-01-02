@@ -45,7 +45,7 @@ set_source_files_properties(ui.c PROPERTIES COMPILE_DEFINITIONS
   OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/PressStart2P-Regular.ttf)
 add_dependencies(virtualjaguar_wiiu core_lib)
 target_include_directories(virtualjaguar_wiiu PRIVATE
-  ${COMM}/include ${ROOT}/src/core ${ROOT}/src/tom ${ROOT}/src/jerry
+  ${COMM}/include ${ROOT}/src/core ${ROOT}/src/tom ${ROOT}/src/jerry ${ROOT}/src
   ${SDL_INCLUDE_DIRS})
 target_compile_options(virtualjaguar_wiiu PRIVATE -O2 -Wall ${SDL_CFLAGS_OTHER})
 # See plat_gamepad_gets().

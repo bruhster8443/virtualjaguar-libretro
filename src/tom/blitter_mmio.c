@@ -633,6 +633,48 @@ void BlitterDbgLogReset(void)
    blitDbgFramePtr = NULL;
 }
 
+/* ---- census: see blitter.h ---------------------------------------------- */
+
+uint32_t (*blitCensusClock)(void);
+struct BlitKind blitCensus[BLIT_KINDS];
+
+static void blit_counted(void)
+{
+   uint32_t cmd   = GET32(blitter_ram, COMMAND);
+   uint32_t a1    = GET32(blitter_ram, A1_FLAGS);
+   uint32_t a2    = GET32(blitter_ram, A2_FLAGS);
+   uint32_t count = GET32(blitter_ram, PIXLINECOUNTER);
+   uint32_t base1 = GET32(blitter_ram, A1_BASE) >> 12;
+   uint32_t base2 = GET32(blitter_ram, 0x24) >> 12;    /* A2_BASE */
+   uint32_t start = blitCensusClock();
+   struct BlitKind *k = blitCensus, *least = blitCensus;
+   int i;
+
+   BlitterMidsummer2();
+   start = blitCensusClock() - start;
+   for (i = 0; i < BLIT_KINDS; i++, k++)
+   {
+      if (k->calls && k->cmd == cmd && k->a1_flags == a1 && k->a2_flags == a2)
+         break;
+      if (k->ticks < least->ticks)
+         least = k;
+   }
+   if (i == BLIT_KINDS)
+   {
+      k = least;
+      memset(k, 0, sizeof(*k));
+      k->cmd      = cmd;
+      k->a1_flags = a1;
+      k->a2_flags = a2;
+   }
+   /* DSTA2: bit 11 */
+   k->from    = (cmd & 0x800) ? base1 : base2;
+   k->to      = (cmd & 0x800) ? base2 : base1;
+   k->calls++;
+   k->pixels += (count >> 16) * (count & 0xFFFF);
+   k->ticks  += start;
+}
+
 
 void BlitterWriteWord(uint32_t offset, uint16_t data, uint32_t who)
 {
@@ -794,7 +836,12 @@ void BlitterWriteWordPart(uint32_t offset, uint16_t data, uint32_t who, int long
          if (vjs.useFastBlitter)
             blitter_blit(GET32(blitter_ram, COMMAND));
          else
-            BlitterMidsummer2();
+         {
+            if (blitCensusClock)
+               blit_counted();
+            else
+               BlitterMidsummer2();
+         }
       }
       blit_in_progress = 0;
 

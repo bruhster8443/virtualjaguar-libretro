@@ -2516,6 +2516,11 @@ void GPUResetStats(void)
 {
 }
 
+uint8_t *GPULocalRAM(void)
+{
+   return gpu_ram_8;
+}
+
 int GPUIsRunning(void)
 {
    return GPU_RUNNING ? 1 : 0;
@@ -3331,6 +3336,35 @@ static void gpu_idle_probe_abandon(uint32_t head, uint32_t jr)
 	idleProbeStage = 0;
 }
 
+static INLINE void gpu_rest_step(uint16_t op)
+{
+	gpu_instruction = op;
+	gpu_opcode_first_parameter  = (op >> 5) & 0x1F;
+	gpu_opcode_second_parameter = op & 0x1F;
+	gpu_bus_stall = 0;
+	gpu_pipe_core_stall = 0;
+	executeOpcode(op >> 10);
+	gpu_ldx_slot = NULL;
+}
+
+#define REST_NAME(x)   gpu_##x
+#define REST_BASE      GPU_WORK_RAM_BASE
+#define REST_SIZE      0x1000u
+#define REST_RAM       gpu_ram_8
+#define REST_PC        gpu_pc
+#define REST_REG       gpu_reg
+#define REST_ALT       gpu_alternate_reg
+#define REST_Z         gpu_flag_z
+#define REST_N         gpu_flag_n
+#define REST_C         gpu_flag_c
+#define REST_OPS       gpu_exec_opcode_count
+#define REST_ZERO      gpu_convert_zero
+#define REST_STEP(op)  gpu_rest_step(op)
+#define REST_CYCLES    gpu_opcode_cycles
+#define REST_OPERANDS  gpu_idle_operands
+#define REST_OP_FLAGS  gpu_pipe_flags
+#include "risc_rest.h"
+
 /* Called from GPUExec immediately after a taken backward/self `jr`, with
  * gpu_pc already at the loop head and the delay slot already executed.
  * Returns the (possibly advanced) cycle budget. */
@@ -3349,6 +3383,18 @@ static int32_t GPUIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 	{
 		gpu_idle_probe_abandon(head, jrAddr);
 		return cycles;
+	}
+
+	/* The loop recorded earlier, in the state it was recorded in. */
+	if (head == gpu_rest.head && gpu_rest.ready && !gpuFlagsRetireDelay)
+	{
+		int32_t last, over;
+		if (gpu_rest_run(0, cycles, &last, &over))
+		{
+			gpuExecSliceRemaining = last;
+			idleProbeStage        = 0;
+			return over;
+		}
 	}
 
 	/* No retire-delay reset here, deliberately: only a G_FLAGS store
@@ -3411,6 +3457,23 @@ static int32_t GPUIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 			cur = (gpu_reg == gpu_reg_bank_0) ? 0 : 32;
 			if (gpu_idle_check_body(delta, cur, 32 - cur))
 			{
+				/* Remember it, for the slices to come. */
+				if (cycles > cost && !gpuFlagsRetireDelay)
+				{
+					int32_t last, over;
+					n = gpu_rest_record(head, jrAddr);
+					if (n)
+					{
+						idleProbeStage = 0;
+						cycles -= n;
+						if (cycles > 0 && gpu_rest_run(0, cycles, &last, &over))
+						{
+							gpuExecSliceRemaining = last;
+							return over;
+						}
+						return cycles;
+					}
+				}
 				n = (cycles / cost) - 1;
 				idleProbeStage = 0;
 				if (n <= 0)
@@ -3703,6 +3766,23 @@ void GPUExec(int32_t cycles)
    if (gdbArmedGPU)
       idleSkipActive = 0;
 #endif
+   /* Still waiting where the last slice left it? (risc_rest.h) */
+   if (gpu_rest.at >= 0 && idleSkipActive && !hazOn && !gpuFlagsRetireDelay
+#ifdef VJ_TRACE
+         && !gpu_busy_armed
+#endif
+         && !hotspotActive && GPU_RUNNING)
+   {
+      int32_t last, over;
+      if (gpu_rest_run(gpu_rest.at, cycles, &last, &over))
+      {
+         gpuExecSliceRemaining = last;
+#ifdef VJ_RISC_JIT
+         RiscJitCount(RJIT_GPU, cycles);
+#endif
+         cycles = 0;
+      }
+   }
    /* Probe + reject memo are re-derived from scratch every call, so
     * nothing here reaches a savestate and nothing survives a slice. */
    idleProbeStage = 0;

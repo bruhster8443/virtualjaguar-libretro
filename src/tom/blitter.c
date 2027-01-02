@@ -30,6 +30,8 @@
 #include "shadowfb.h"
 #include "state.h"
 #include "blit_memo.h"
+#include "gpu.h"
+#include "risc_jit.h"
 #include "perf_iface.h"
 #include "../core/vjtrace.h"
 
@@ -2614,10 +2616,13 @@ void BlitterMidsummer2(void)
             srcshift |= (srcen && phrase_mode ? shftv0 & 0x38 : 0);
          }
 
-         /* The usual kinds of blit, computed directly: blitter_direct.h. */
+         /* The usual kinds of blit, computed directly: blitter_direct.h.
+          * A1's Y add bit also serves A2, so columns drawn through A2 from an
+          * A1 that steps by its increment have it set.  For such an A1 it
+          * means nothing without the sign bit. */
          if (!never_ends && !bcompen && !srcenz && !adddsel
-               && (srcen || !srcenx) && !(gourd && srcshade)
-               && a2addx != 3 && !(a1addx == 3 && a1addy)
+               && (srcen || !srcenx)
+               && a2addx != 3 && !(a1addx == 3 && a1addy && a1ysign)
                && (!srcen || a1_pixsize == a2_pixsize)
                && (pixsize == 4
                   || (pixsize == 3 && !dstenz && !dstwrz && !gourz)

@@ -153,6 +153,23 @@ static DSP_NOINLINE void DSP_UNTIMED_NAME(int32_t cycles)
 	 * the plain instance. */
 	idleSkipActive = 0;
 #endif
+#if !DSP_UNTIMED_HAZ && !DSP_UNTIMED_GDB
+	/* Still waiting where the last slice left it? (risc_rest.h) */
+	if (dsp_rest.at >= 0 && idleSkipActive && !IMASKCleared
+	    && !dspFlagsRetireDelay && DSP_RUNNING)
+	{
+		int32_t last, over;
+		if (dsp_rest_run(dsp_rest.at, cycles, &last, &over))
+		{
+			dspExecRemaining = last;
+			dsp_ldx_slot     = NULL;
+#ifdef VJ_RISC_JIT
+			RiscJitCount(RJIT_DSP, cycles);
+#endif
+			cycles = 0;
+		}
+	}
+#endif
 	/* Probe + reject memo are re-derived from scratch every call, so
 	 * nothing here reaches a savestate and nothing survives a slice. */
 	idleProbeStage = 0;

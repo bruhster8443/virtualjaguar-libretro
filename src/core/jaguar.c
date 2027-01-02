@@ -1514,6 +1514,8 @@ uint32_t JaguarReadLong(uint32_t offset, uint32_t who)
 }
 
 
+void (*jaguarSliceHook)(void);
+
 /* Cartridge reads come straight from jaguarMainROM (risc_jit_ppc.c). */
 int JaguarCartReadsPlain(void)
 {
@@ -2493,6 +2495,8 @@ void JaguarExecuteNew(void)
          GPUExec(GPUSliceRemaining());
          GPUEndSlice();
          DSPExec(DSPSliceRemaining());
+         if (jaguarSliceHook)
+            jaguarSliceHook();
          sliceDoneUs = 0.0;
          jaguarRunUs += timeDelta;
          SubtractEventTimes(timeDelta, EVENT_MAIN);
@@ -2517,6 +2521,8 @@ void JaguarExecuteNew(void)
          GPUExec(GPUSliceRemaining());
          GPUEndSlice();
          DSPExec(DSPSliceRemaining());
+         if (jaguarSliceHook)
+            jaguarSliceHook();
          sliceDoneUs = 0.0;
          jaguarRunUs += timeDelta;
          SubtractEventTimes(timeDelta, EVENT_JERRY);

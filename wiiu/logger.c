@@ -3,6 +3,12 @@
 #include "logger.h"
 #include "line_thread.h"
 #include "risc_jit.h"
+#include "blitter.h"
+#include "dsp.h"
+#include "gpu.h"
+#include "jaguar.h"
+#include "m68000/m68kinterface.h"
+#include "vjag_memory.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -307,6 +313,102 @@ void log_audio(Uint32 queued_bytes, int dropped)
       queue_max = queued_bytes;
 }
 
+/* ---- profile, in the sampled frames only -------------------------------- */
+
+extern uint32_t gpu_pc;
+
+/* Where the GPU and the 68000 are after each slice: a loop they spend their
+ * time in shows up again and again. */
+static unsigned short gpu_at[2048];
+static struct { Uint32 pc; unsigned hits; } cpu_at[256];
+static unsigned slices;
+
+static uint32_t census_clock(void)
+{
+   return (uint32_t)SDL_GetPerformanceCounter();
+}
+
+static void count_slice(void)
+{
+   Uint32 pc = m68k_get_reg(NULL, M68K_REG_PC) & 0xFFFFF0;
+   int i = (pc >> 4) & 255;
+
+   slices++;
+   if (GPUIsRunning() && gpu_pc - 0xF03000u < 0x1000u)
+      gpu_at[(gpu_pc & 0xFFF) >> 1]++;
+   if (cpu_at[i].pc == pc)
+      cpu_at[i].hits++;
+   else if (!cpu_at[i].hits || !--cpu_at[i].hits)
+   {
+      cpu_at[i].pc   = pc;
+      cpu_at[i].hits = 1;
+   }
+}
+
+static void profile(int on)
+{
+   blitCensusClock = on ? census_clock : NULL;
+   jaguarSliceHook = on ? count_slice : NULL;
+}
+
+static void report_profile(void)
+{
+   char code[256];
+   int i, n, best;
+   size_t used;
+
+   for (n = 0; n < 4; n++)
+   {
+      struct BlitKind *k = blitCensus;
+      for (i = 1; i < BLIT_KINDS; i++)
+         if (blitCensus[i].ticks > k->ticks)
+            k = &blitCensus[i];
+      if (!k->calls || ms(k->ticks) < 0.3 * sampled)
+         break;
+      log_line("blit: %.2f ms per frame | cmd %08X a1 %08X a2 %08X | %u calls, "
+               "%u pixels, %.0f ns each | from %03Xxxx to %03Xxxx",
+               ms(k->ticks) / sampled, (unsigned)k->cmd, (unsigned)k->a1_flags,
+               (unsigned)k->a2_flags, k->calls / sampled, k->pixels / sampled,
+               k->pixels ? ms(k->ticks) * 1e6 / k->pixels : 0.0,
+               (unsigned)k->from, (unsigned)k->to);
+      k->ticks = 0;
+   }
+   memset(blitCensus, 0, sizeof(blitCensus));
+
+   for (best = 0, i = 1; i < 2048; i++)
+      if (gpu_at[i] > gpu_at[best])
+         best = i;
+   if (gpu_at[best] * 20u > slices)
+   {
+      int from = best - 14 < 0 ? 0 : best - 14;
+      for (used = 0, i = from; i < from + 30 && i < 2048; i++)
+         used += snprintf(code + used, sizeof(code) - used, "%s%04X",
+               i == best ? " >" : " ", GPUReadWord(0xF03000 + i * 2, GPU));
+      log_line("gpu is at $%05X in %u%% of slices:%s", 0xF03000 + best * 2,
+               gpu_at[best] * 100u / slices, code);
+   }
+   memset(gpu_at, 0, sizeof(gpu_at));
+
+   for (best = 0, i = 1; i < 256; i++)
+      if (cpu_at[i].hits > cpu_at[best].hits)
+         best = i;
+   if (cpu_at[best].hits * 10u > slices)
+   {
+      Uint32 pc = cpu_at[best].pc;
+      const uint8_t *at = pc < 0x1FFF00 ? jaguarMainRAM + pc
+                        : pc >= 0x800000 && pc < 0xDFF000 && JaguarCartReadsPlain()
+                        ? jaguarMainROM + (pc - 0x800000) : NULL;
+      for (used = 0, i = 0; at && i < 24; i++)
+         used += snprintf(code + used, sizeof(code) - used, " %02X%02X",
+                          at[i * 2], at[i * 2 + 1]);
+      code[used] = '\0';
+      log_line("68000 is at $%06X in %u%% of slices:%s", (unsigned)pc,
+               cpu_at[best].hits * 100u / slices, code);
+   }
+   memset(cpu_at, 0, sizeof(cpu_at));
+   slices = 0;
+}
+
 static void report(Uint64 now)
 {
    char chips[768];
@@ -401,6 +503,8 @@ static void report(Uint64 now)
       }
       last_jit[i] = now_jit;
    }
+   if (sampled)
+      report_profile();
    if (core_skipped)
       log_line("%u core messages left out this second", core_skipped);
 }
@@ -412,6 +516,7 @@ void log_frame(const log_frame_t *frame)
    frames++;
    sampled += sampling;
    sampling = ++frame_number % SAMPLE_EVERY == 0;
+   profile(sampling);
    sum_run += frame->run;
    sum_draw += frame->draw;
    sum_present += frame->present;
