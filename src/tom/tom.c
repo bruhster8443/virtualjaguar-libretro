@@ -2078,6 +2078,8 @@ void TOMExecHalfline(uint16_t halfline, bool render)
             }
          }
       }
+      else
+         lineThreadDrawing = 0;
    }
 
    VJP_LEAVE(VJP_OP);

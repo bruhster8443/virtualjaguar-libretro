@@ -18,7 +18,7 @@ enum
 {
    ID_RESET, ID_SAVE, ID_DISPLAY, ID_ASK_DISPLAY, ID_FOLDER, ID_COVERS, ID_FPS,
    ID_JIT, ID_CORE, ID_BLITTER,
-   ID_AUDIO, ID_VOLUME, ID_UPSCALE, ID_STRETCH, ID_SMOOTH, ID_PAL,
+   ID_AUDIO, ID_VOLUME, ID_UPSCALE, ID_STRETCH, ID_SMOOTH, ID_FRAMESKIP, ID_PAL,
    ID_REBIND, ID_EMULATED, ID_BUTTON
 };
 
@@ -32,8 +32,20 @@ struct row
 
 #define MAX_ROWS    32
 #define ROWS_SHOWN  7
-#define ROW_Y(i)    (UI_Y(126) + (i) * UI_Y(86))
-#define ROW_H       UI_Y(69)
+/* The rows, in the middle with room around them. */
+#define ROW_X       120
+#define ROW_W       1040
+#define ROW_STEP    74
+#define ROW_H       46
+#define ROW_Y(i)    (112 + (i) * ROW_STEP)
+#define CELL_W      150          /* "Edit" or a switch, on the right */
+#define BIND_W      340
+#define CELL_GAP    20
+#define TAB_X(i)    (190 + (i) * 310)
+#define TAB_Y       14
+#define TAB_W       280
+#define TAB_H       50
+#define BAR_H       78
 #define MAX_CHOICES 256
 #define CHOICES_SHOWN 7
 #define REBIND_MS   6000
@@ -115,6 +127,11 @@ static void make_rows(void)
       else
          snprintf(text, sizeof(text), "Video Upscaling: %dx", scale);
       add(ROW_EDIT, ID_UPSCALE, NULL, text, "(Done by the GPU)");
+      add(ROW_EDIT, ID_FRAMESKIP, NULL,
+          settings.frameskip == FRAMESKIP_OFF ? "Frameskip: Off"
+          : settings.frameskip == FRAMESKIP_1 ? "Frameskip: 1"
+          : settings.frameskip == FRAMESKIP_2 ? "Frameskip: 2"
+          : "Frameskip: Auto", "");
       add(ROW_SWITCH, ID_STRETCH, &settings.stretch, "Stretch to 16:9", "");
       add(ROW_SWITCH, ID_SMOOTH, &settings.smooth, "Smooth Picture", "");
       add(ROW_SWITCH, ID_PAL, &settings.pal, "PAL Console (50 Hz)", next);
@@ -273,6 +290,7 @@ static void picked(int n)
       case ID_DISPLAY:  settings.display = n; break;
       case ID_VOLUME:   settings.volume = 100 - n * 10; break;
       case ID_UPSCALE:  settings.upscale = n + 1; break;
+      case ID_FRAMESKIP: settings.frameskip = n; break;
       case ID_REBIND:   rebind_type = n; break;
       case ID_EMULATED:
          settings.pad_type = n;
@@ -314,6 +332,13 @@ static void edit(int id)
          choice("2x", settings.upscale >= 2);
          if (max_upscale() >= 3)
             choice("3x", settings.upscale == 3);
+         break;
+      case ID_FRAMESKIP:
+         open_popup(id, "Frameskip");
+         choice("Off", settings.frameskip == FRAMESKIP_OFF);
+         choice("1", settings.frameskip == FRAMESKIP_1);
+         choice("2", settings.frameskip == FRAMESKIP_2);
+         choice("Auto", settings.frameskip == FRAMESKIP_AUTO);
          break;
       case ID_REBIND:
       case ID_EMULATED:
@@ -465,8 +490,6 @@ static void activate(struct row *r)
       edit(r->id);
 }
 
-static const int tab_x[TABS] = { 16, 501, 985 };
-
 int menu_update(uint32_t pressed, uint32_t held, const struct touch *t)
 {
    int i, done = 0, chosen = -1;
@@ -492,18 +515,18 @@ int menu_update(uint32_t pressed, uint32_t held, const struct touch *t)
       if (pressed & (PAD_B | PAD_HOME))
          done = 1;
       for (i = 0; i < TABS; i++)
-         if (touched(t, UI_X(tab_x[i]), 0, UI_X(400), UI_Y(112)))
+         if (touched(t, TAB_X(i), 0, TAB_W, BAR_H))
             open_tab(i);
       if (t->began)
          drag_from = scroll;
       if (t->held && t->dragged && row_count > ROWS_SHOWN)
       {
-         int at = drag_from + (t->start_y - t->y) / UI_Y(86);
+         int at = drag_from + (t->start_y - t->y) / ROW_STEP;
          int last = row_count - ROWS_SHOWN;
          scroll = at < 0 ? 0 : at > last ? last : at;
       }
       for (i = 0; i < ROWS_SHOWN && scroll + i < row_count; i++)
-         if (touched(t, 0, ROW_Y(i), 1280, ROW_H))
+         if (touched(t, ROW_X, ROW_Y(i) - 8, ROW_W, ROW_H + 16))
             chosen = focus = scroll + i;
       if (chosen >= 0 && rows[chosen].id == ID_SAVE
           && rows[chosen].kind == ROW_ACTION)
@@ -521,64 +544,44 @@ int menu_update(uint32_t pressed, uint32_t held, const struct touch *t)
    return done;
 }
 
-/* A label and a smaller note, centred together. */
-static void label(const struct row *r, int x, int y, int w, int h)
+/* A label on the left, its note on the right. */
+static void label(const struct row *r, int x, int y, int w)
 {
-   int size = TEXT_LARGE, big = (int)strlen(r->label);
-   int note = (int)strlen(r->note) * TEXT_TINY, gap = note ? 20 : 0, left;
-
-   if (big * size + gap + note > w - 16)
-      size = TEXT_SMALL;
-   left = x + (w - big * size - gap - note) / 2;
-   ui_text_left(r->label, size, left, y + h / 2, UI_WHITE);
-   if (note)
-      ui_text_left(r->note, TEXT_TINY, left + big * size + gap,
-                   y + h / 2 + 4, UI_WHITE);
+   ui_text_left(r->label, TEXT_SMALL, x + 20, y + ROW_H / 2 + 1, UI_WHITE);
+   if (r->note[0])
+      ui_text_left(r->note, TEXT_TINY,
+                   x + w - 20 - (int)strlen(r->note) * TEXT_TINY,
+                   y + ROW_H / 2 + 1, UI_WHITE);
 }
 
 static void draw_row(const struct row *r, int y, int chosen)
 {
-   static const char hint[] = "(Tap/Select to Rebind)";
-   int x = UI_X(17), right = UI_X(1385), h = ROW_H, radius = UI_X(9);
+   int cell_w = r->kind == ROW_BIND ? BIND_W : CELL_W;
+   int w = ROW_W - cell_w - CELL_GAP, cell = ROW_X + ROW_W - cell_w;
 
    if (r->kind == ROW_ACTION)
-      ui_button(r->label, TEXT_LARGE, x, y, right - x, h, radius, chosen);
-   else if (r->kind == ROW_BIND)
    {
-      int cell = UI_X(1006), w = right - cell;
-      const char *name = button_name(settings.bind[rebind_type][r->button]);
-      ui_button("", TEXT_LARGE, x, y, UI_X(984) - x, h, radius, chosen);
-      label(r, x, y, UI_X(984) - x, h);
-      ui_button("", TEXT_LARGE, cell, y, w, h, radius, chosen);
-      if (strlen(name) <= 2)
-      {
-         ui_text(name, TEXT_LARGE, cell + 42, y + h / 2, 60, UI_WHITE);
-         ui_text(hint, TEXT_TINY, right - 8 - (int)strlen(hint) * TEXT_TINY / 2,
-                 y + h / 2 + 4, w,
-                 UI_WHITE);
-      }
-      else
-      {
-         ui_text(name, TEXT_LARGE, cell + w / 2, y + 23, w - 10, UI_WHITE);
-         ui_text(hint, TEXT_TINY, cell + w / 2, y + 48, w, UI_WHITE);
-      }
+      ui_button(r->label, TEXT_SMALL, ROW_X + 270, y, ROW_W - 540, ROW_H, 12,
+                chosen);
+      return;
    }
+   /* The label is only text; what can be pressed stands out. */
+   ui_round(ROW_X, y, w, ROW_H, 12, UI_PANEL);
+   label(r, ROW_X, y, w);
+   if (r->kind == ROW_BIND)
+      ui_button(button_name(settings.bind[rebind_type][r->button]), TEXT_SMALL,
+                cell, y, cell_w, ROW_H, 12, chosen);
+   else if (r->kind == ROW_EDIT)
+      ui_button("Edit", TEXT_SMALL, cell, y, cell_w, ROW_H, 12, chosen);
    else
    {
-      int cell = UI_X(1211);
-      ui_button("", TEXT_LARGE, x, y, UI_X(1194) - x, h, radius, chosen);
-      label(r, x, y, UI_X(1194) - x, h);
-      if (r->kind == ROW_EDIT)
-         ui_button("Edit", TEXT_LARGE, cell, y, right - cell, h, radius, chosen);
-      else
-      {
-         int on = *r->value, w = UI_X(165);
-         if (chosen)
-            ui_round(cell - 3, y - 3, w + 6, h + 6, h / 2 + 3, UI_BRIGHT);
-         ui_round(cell, y, w, h, h / 2, on ? UI_RED : UI_DARK_RED);
-         ui_disc(on ? cell + w - h / 2 : cell + h / 2, y + h / 2, h / 2 - 4,
-                 on ? UI_DARK_RED : UI_RED);
-      }
+      int on = *r->value, pill = 96, x = cell + (cell_w - pill) / 2;
+      if (chosen)
+         ui_round(x - 4, y - 1, pill + 8, ROW_H + 2, ROW_H / 2 + 1, UI_BRIGHT);
+      ui_round(x, y + 3, pill, ROW_H - 6, ROW_H / 2 - 3,
+               on ? UI_RED : UI_DARK_RED);
+      ui_disc(on ? x + pill - ROW_H / 2 + 3 : x + ROW_H / 2 - 3, y + ROW_H / 2,
+              ROW_H / 2 - 7, on ? UI_DARK_RED : UI_RED);
    }
 }
 
@@ -590,23 +593,28 @@ void menu_draw(void)
    int i;
 
    ui_clear(UI_BACK);
-   ui_box(0, 0, 1280, UI_Y(111), UI_DARK_RED, 255);
+   ui_box(0, 0, 1280, BAR_H, UI_DARK_RED, 255);
    for (i = 0; i < TABS; i++)
-      ui_button(name[i], TEXT_LARGE, UI_X(tab_x[i]), UI_Y(8), UI_X(400),
-                UI_Y(95), UI_X(18), i == tab);
+      if (i == tab)
+         ui_button(name[i], TEXT_SMALL, TAB_X(i), TAB_Y, TAB_W, TAB_H, 14, 1);
+      else
+         ui_text(name[i], TEXT_SMALL, TAB_X(i) + TAB_W / 2, TAB_Y + TAB_H / 2,
+                 TAB_W, UI_WHITE);
+   ui_text("L", TEXT_SMALL, 140, TAB_Y + TAB_H / 2, 40, UI_WHITE);
+   ui_text("R", TEXT_SMALL, 1140, TAB_Y + TAB_H / 2, 40, UI_WHITE);
    for (i = 0; i < ROWS_SHOWN && scroll + i < row_count; i++)
       draw_row(&rows[scroll + i], ROW_Y(i), scroll + i == focus);
    if (row_count > ROWS_SHOWN)
    {
-      int track = ROW_Y(ROWS_SHOWN) - ROW_Y(0) - 14;
+      int track = ROW_Y(ROWS_SHOWN - 1) + ROW_H - ROW_Y(0);
       int thumb = track * ROWS_SHOWN / row_count;
-      ui_round(1271, ROW_Y(0) + (track - thumb) * scroll /
+      ui_round(1200, ROW_Y(0) + (track - thumb) * scroll /
                (row_count - ROWS_SHOWN), 6, thumb, 3, UI_RED);
    }
-   ui_text("Controls: L + R to switch tabs,", TEXT_TINY, 200, 676, 600,
-           UI_WHITE);
-   ui_text("D-Pad/Touchscreen to select,", TEXT_TINY, 200, 692, 600, UI_WHITE);
-   ui_text("B to Save + Exit", TEXT_TINY, 200, 708, 600, UI_WHITE);
+   ui_text(tab == TAB_CONTROLS
+           ? "D-Pad / Touch: Select     A: Rebind     B: Save + Exit"
+           : "D-Pad / Touch: Select     A: Change     B: Save + Exit",
+           TEXT_TINY, 640, 690, 1200, UI_WHITE);
    if (rebind.open)
       draw_rebind();
    else if (popup.open)

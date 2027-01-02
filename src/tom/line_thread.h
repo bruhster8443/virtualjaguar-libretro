@@ -66,6 +66,9 @@ void LineThreadGetStats(struct LineThreadStats *out);
 extern uint8_t lineThreadHasLine;   /* the thread owns the line buffer */
 extern uint8_t lineThreadDrawing;   /* ...and draws the current line */
 extern uint8_t lineThreadClutDirty;
+/* Nobody will see this frame: sprites and clears are not even queued.  A
+ * program that reads the line buffer back sees an older line then. */
+extern uint8_t lineThreadDiscard;
 
 bool LineThreadBeginLine(void);     /* true: queue this line */
 void LineThreadClear(uint16_t colour);        /* host byte order, as stored */

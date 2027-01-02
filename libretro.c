@@ -8916,6 +8916,8 @@ void retro_run(void)
    else
       frameskip_counter = 0;
 
+   lineThreadDiscard = tomSkipVideoPresent != 0;
+
    /* Enhancement profile 'auto' runtime watch (P9): evaluated ONLY during
     * the first ENH_WATCH_WINDOW_FRAMES of a loaded session (see the state
     * block's comment for why -- the demotion is a live geometry switch and

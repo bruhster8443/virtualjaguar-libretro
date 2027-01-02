@@ -13,11 +13,18 @@
 /* Reading the clock twice per chip call costs time of its own, so the chips
  * are timed in one frame out of this many. */
 #define SAMPLE_EVERY        8
-#define LOG_BUFFER          (128 * 1024)
+#define LOG_BUFFER          (256 * 1024)
 
 static FILE *file;
-static Uint32 started, flushed;
-static char buffer[LOG_BUFFER];
+static Uint32 started;
+/* Lines collect in one buffer while the other is being written.  The SD card
+ * can take seconds over a write, so a thread does it, not the game. */
+static char buffer[2][LOG_BUFFER];
+static size_t filled;
+static int filling;
+static SDL_mutex *lines_lock, *file_lock;
+static SDL_sem *stop_writer;
+static SDL_Thread *writer;
 
 static struct retro_perf_counter *counters[MAX_COUNTERS];
 static retro_perf_tick_t last_total[MAX_COUNTERS], last_calls[MAX_COUNTERS];
@@ -40,31 +47,78 @@ static double ms(Uint64 ticks)
    return ticks * 1000.0 / frequency;
 }
 
-void log_line(const char *fmt, ...)
+static void write_lines(void)
 {
-   va_list args;
+   const char *text;
+   size_t size;
+
    if (!file)
       return;
-   fprintf(file, "[%9.3f] ", (SDL_GetTicks() - started) / 1000.0);
+   SDL_LockMutex(file_lock);
+   SDL_LockMutex(lines_lock);
+   text = buffer[filling];
+   size = filled;
+   filling ^= 1;
+   filled = 0;
+   SDL_UnlockMutex(lines_lock);
+   if (size)
+   {
+      fwrite(text, 1, size, file);
+      fflush(file);
+   }
+   SDL_UnlockMutex(file_lock);
+}
+
+static int writer_main(void *unused)
+{
+   (void)unused;
+   SDL_SetThreadPriority(SDL_THREAD_PRIORITY_LOW);
+   while (SDL_SemWaitTimeout(stop_writer, LOG_FLUSH_MS) == SDL_MUTEX_TIMEDOUT)
+      write_lines();
+   return 0;
+}
+
+void log_line(const char *fmt, ...)
+{
+   char line[1200];
+   va_list args;
+   int used, more, full;
+
+   if (!file)
+      return;
+   used = snprintf(line, sizeof(line), "[%9.3f] ",
+                   (SDL_GetTicks() - started) / 1000.0);
    va_start(args, fmt);
-   vfprintf(file, fmt, args);
+   more = vsnprintf(line + used, sizeof(line) - used - 1, fmt, args);
    va_end(args);
-   fputc('\n', file);
-   if (SDL_GetTicks() - flushed >= LOG_FLUSH_MS)
-      log_flush();
+   if (more < 0)
+      return;
+   used += more;
+   if (used > (int)sizeof(line) - 2)
+      used = (int)sizeof(line) - 2;
+   line[used++] = '\n';
+   SDL_LockMutex(lines_lock);
+   full = filled + used > LOG_BUFFER;
+   if (!full)
+   {
+      memcpy(buffer[filling] + filled, line, used);
+      filled += used;
+   }
+   SDL_UnlockMutex(lines_lock);
+   /* Half a minute is some 50 KB, so this takes a very slow card. */
+   if (full)
+      write_lines();
 }
 
 void log_flush(void)
 {
-   if (file)
-      fflush(file);
-   flushed = SDL_GetTicks();
+   write_lines();
 }
 
 void log_core(enum retro_log_level level, const char *fmt, va_list args)
 {
    static const char *const name[] = { "debug", "info", "warn", "error" };
-   size_t len = strlen(fmt);
+   char text[1024];
 
    if (!file || level < RETRO_LOG_INFO)
       return;
@@ -74,11 +128,10 @@ void log_core(enum retro_log_level level, const char *fmt, va_list args)
       core_skipped++;
       return;
    }
-   fprintf(file, "[%9.3f] core %s: ", (SDL_GetTicks() - started) / 1000.0,
-           name[level <= RETRO_LOG_ERROR ? level : RETRO_LOG_ERROR]);
-   vfprintf(file, fmt, args);
-   if (!len || fmt[len - 1] != '\n')
-      fputc('\n', file);
+   vsnprintf(text, sizeof(text), fmt, args);
+   text[strcspn(text, "\r\n")] = '\0';
+   log_line("core %s: %s",
+            name[level <= RETRO_LOG_ERROR ? level : RETRO_LOG_ERROR], text);
    if (level >= RETRO_LOG_ERROR)
       log_flush();
 }
@@ -93,9 +146,11 @@ void log_open(const char *dir)
    remove(previous);
    rename(path, previous);
    file = fopen(path, "w");
-   if (file)
-      setvbuf(file, buffer, _IOFBF, sizeof(buffer));
    started = SDL_GetTicks();
+   lines_lock  = SDL_CreateMutex();
+   file_lock   = SDL_CreateMutex();
+   stop_writer = SDL_CreateSemaphore(0);
+   writer = SDL_CreateThread(writer_main, "vj log", NULL);
    frequency = SDL_GetPerformanceFrequency();
    log_line("Virtual Jaguar for Wii U, built %s %s", __DATE__, __TIME__);
    log_line("Once a second in game: speed, frame times (ms per frame), then "
@@ -126,6 +181,13 @@ void log_close(void)
    if (!file)
       return;
    log_line("closed normally");
+   if (writer)
+   {
+      SDL_SemPost(stop_writer);
+      SDL_WaitThread(writer, NULL);
+      writer = NULL;
+   }
+   write_lines();
    fclose(file);
    file = NULL;
 }
@@ -253,7 +315,7 @@ static void report(Uint64 now)
    int i;
 
    log_line("speed %.1f/%.0f FPS | run avg %.1f min %.1f max %.1f | draw %.1f "
-            "| present %.1f | over budget %u/%u | repeated frames %u",
+            "| present %.1f | over budget %u/%u | pictures skipped %u",
             frames / seconds, target, ms(sum_run) / frames, ms(min_run),
             ms(max_run), ms(sum_draw) / frames, ms(sum_present) / frames,
             late_frames, frames, duplicates);

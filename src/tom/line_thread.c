@@ -37,6 +37,7 @@ struct Bitmap
 uint8_t lineThreadHasLine;
 uint8_t lineThreadDrawing;
 uint8_t lineThreadClutDirty;
+uint8_t lineThreadDiscard;
 
 static const struct LineThreadOS *lt_os;
 static uint32_t lt_ring[RING_WORDS];
@@ -280,6 +281,8 @@ bool LineThreadBeginLine(void)
 
 void LineThreadClear(uint16_t colour)
 {
+   if (lineThreadDiscard)
+      return;
    queue(CMD_CLEAR, 1)[0] = ((uint32_t)colour << 16) | colour;
 }
 
@@ -302,6 +305,8 @@ bool LineThreadBitmap(int32_t first, int32_t last, int delta,
    }
    if (phrases > 1024)
       return false;
+   if (lineThreadDiscard)
+      return true;
    if (lineThreadClutDirty)
    {
       memcpy(queue(CMD_CLUT, sizeof(lt_clut) / 4), tomRam8 + 0x400,

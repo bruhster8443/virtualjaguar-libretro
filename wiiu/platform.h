@@ -31,6 +31,8 @@ int         plat_touch(int *x, int *y);
 Uint32      plat_window_flags(void);
 Uint32      plat_pad_window_flags(void);
 void        plat_swap(void);
+/* Does what is presented next reach the GamePad too? */
+void        plat_gamepad_gets(int on);
 void        plat_screens(int tv, int gamepad);  /* on or off */
 const char *plat_sd_root(void);
 const char *plat_data_dir(void);

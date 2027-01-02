@@ -48,6 +48,9 @@ target_include_directories(virtualjaguar_wiiu PRIVATE
   ${COMM}/include ${ROOT}/src/core ${ROOT}/src/tom ${ROOT}/src/jerry
   ${SDL_INCLUDE_DIRS})
 target_compile_options(virtualjaguar_wiiu PRIVATE -O2 -Wall ${SDL_CFLAGS_OTHER})
+# See plat_gamepad_gets().
+target_link_options(virtualjaguar_wiiu PRIVATE
+  -Wl,--wrap=GX2CopyColorBufferToScanBuffer)
 target_link_libraries(virtualjaguar_wiiu
   ${CORE_LIB} ${SDL_STATIC_LDFLAGS} m)
 

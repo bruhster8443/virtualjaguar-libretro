@@ -17,7 +17,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 
-#define VERSION      "v0.7.0"
+#define VERSION      "v0.7.1"
 #define SCREEN_W     1280
 #define SCREEN_H     720
 #define MAX_GAMES    512
@@ -53,6 +53,7 @@ static struct touch touch;
 static int settings_from;             /* the state to go back to */
 static struct settings before;        /* as they were on opening the menu */
 static int options_changed;
+static int skipping;                  /* this frame will not be shown */
 static int scan;                      /* counts scans of the game folder */
 static int on_settings;               /* the list's Settings button */
 static int cover_asked = -1;          /* game last asked for */
@@ -118,6 +119,10 @@ static bool environment(unsigned cmd, void *data)
             return false;
          return true;
       }
+      case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
+         *(int *)data = RETRO_AV_ENABLE_AUDIO
+                        | (skipping ? 0 : RETRO_AV_ENABLE_VIDEO);
+         return true;
       case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
          *(bool *)data = options_changed != 0;
          options_changed = 0;
@@ -132,8 +137,8 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
    SDL_Rect rect;
    Uint64 start;
 
-   log_video(w, h, !data);
-   if (!data || !w || !h)
+   log_video(w, h, !data || skipping);
+   if (skipping || !data || !w || !h)
       return;
    /* The copy is done by DMA only if the texture's rows are exactly as far
     * apart as the core's, which a multiple of 64 pixels makes them. */
@@ -859,13 +864,15 @@ static SDL_Texture *upscale(SDL_Rect *src)
 
    if (scale <= 1)
       return frame_texture;
+   /* The texture is RGBA because that is how the GPU writes it.  SDL reads the
+    * other orders through a swizzle that does not exist for writing. */
    if (w > large_w || h > large_h)
    {
       if (large_texture)
          SDL_DestroyTexture(large_texture);
       large_w = w > large_w ? w : large_w;
       large_h = h > large_h ? h : large_h;
-      large_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+      large_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888,
             SDL_TEXTUREACCESS_TARGET, large_w, large_h);
       if (!large_texture)
       {
@@ -1070,15 +1077,17 @@ static int number_pad_on(void)
    return state == STATE_GAME && screens_shown == DISPLAY_BOTH && pad_renderer;
 }
 
-/* Everything drawn goes to both screens; then the number pad, if it is there,
- * takes the GamePad's place. */
+/* What is drawn goes to both screens, or only to the TV if the GamePad has the
+ * number pad. */
 static void present(void)
 {
    static int held = -1;
    static double fps;
    static Uint32 lit_until;
 
+   plat_gamepad_gets(!number_pad_on());
    SDL_RenderPresent(renderer);
+   plat_gamepad_gets(1);
    if (number_pad_on())
    {
       int now = number_touched();
@@ -1356,6 +1365,22 @@ static void crash_landing(const char *what)
    }
 }
 
+/* Whether to leave out the next picture.  `behind` is how late the game is, in
+ * frames.  The game itself always runs every frame. */
+static int skip_next(double behind)
+{
+   static int in_a_row;
+   int most = settings.frameskip;
+
+   if (most == FRAMESKIP_AUTO)
+      most = behind >= 2.0 ? 2 : behind >= 0.5 ? 1 : 0;
+   if (in_a_row < most)
+      in_a_row++;
+   else
+      in_a_row = 0;
+   return in_a_row != 0;
+}
+
 /* ---- main -------------------------------------------------------------- */
 
 int main(int argc, char **argv)
@@ -1366,6 +1391,7 @@ int main(int argc, char **argv)
    int running = 1, foreground = 1;
    int frames = 0, i;
    Uint64 frequency, next_frame, fps_start;
+   double behind = 0.0;
 
    (void)argc;
    (void)argv;
@@ -1490,12 +1516,15 @@ int main(int argc, char **argv)
          Uint64 t0, t1, t2;
 
          joypadDirect = jaguar_buttons();
+         skipping = skip_next(behind);
          t0 = SDL_GetPerformanceCounter();
          retro_run();
          t1 = SDL_GetPerformanceCounter();
-         draw_game();
+         if (!skipping)
+            draw_game();
          t2 = SDL_GetPerformanceCounter();
-         present();
+         if (!skipping)
+            present();
          timing.run = t1 - t0;
          timing.draw = t2 - t1;
          timing.present = SDL_GetPerformanceCounter() - t2;
@@ -1521,14 +1550,26 @@ int main(int argc, char **argv)
             show_screens(settings.display);
       }
 
-      /* Run at the console's field rate (60 Hz, or 50 for PAL); menus at 60. */
-      next_frame += (Uint64)(frequency /
-            (state == STATE_GAME ? core_fps : 60.0));
-      now = SDL_GetPerformanceCounter();
-      if (next_frame > now)
-         SDL_Delay((Uint32)((next_frame - now) * 1000 / frequency));
-      else
-         next_frame = now;
+      /* Run at the console's field rate (60 Hz, or 50 for PAL); menus at 60.
+       * A game may make up for slow frames with the quick ones after them, up
+       * to three frames' worth. */
+      {
+         Uint64 period = (Uint64)(frequency /
+               (state == STATE_GAME ? core_fps : 60.0));
+         Uint64 most = state == STATE_GAME ? 3 * period : 0;
+
+         next_frame += period;
+         now = SDL_GetPerformanceCounter();
+         behind = 0.0;
+         if (next_frame > now)
+            SDL_Delay((Uint32)((next_frame - now) * 1000 / frequency));
+         else
+         {
+            if (now - next_frame > most)
+               next_frame = now - most;
+            behind = (double)(now - next_frame) / period;
+         }
+      }
 
       if (state != STATE_GAME)
       {

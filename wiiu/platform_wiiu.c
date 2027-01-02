@@ -186,6 +186,26 @@ Uint32 plat_pad_window_flags(void)
    return SDL_WINDOW_WIIU_PREVENT_SWAP | SDL_WINDOW_WIIU_GAMEPAD_ONLY;
 }
 
+/* SDL copies the app's window to both screens.  With the number pad there,
+ * the GamePad must never get the game at all: the screen buffer may be on
+ * display already, and the game would show in strips before the number pad
+ * covers it again.  The linker sends SDL's copies through here. */
+static int gamepad_gets = 1;
+
+void __real_GX2CopyColorBufferToScanBuffer(const GX2ColorBuffer *buffer,
+      GX2ScanTarget target);
+void __wrap_GX2CopyColorBufferToScanBuffer(const GX2ColorBuffer *buffer,
+      GX2ScanTarget target);
+
+void __wrap_GX2CopyColorBufferToScanBuffer(const GX2ColorBuffer *buffer,
+      GX2ScanTarget target)
+{
+   if (gamepad_gets || target != GX2_SCAN_TARGET_DRC)
+      __real_GX2CopyColorBufferToScanBuffer(buffer, target);
+}
+
+void plat_gamepad_gets(int on) { gamepad_gets = on; }
+
 void plat_swap(void)
 {
    GX2SwapScanBuffers();
