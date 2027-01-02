@@ -18,7 +18,7 @@ enum
 {
    ID_RESET, ID_SAVE, ID_DISPLAY, ID_ASK_DISPLAY, ID_FOLDER, ID_COVERS, ID_FPS,
    ID_JIT, ID_CORE, ID_BLITTER,
-   ID_AUDIO, ID_VOLUME, ID_UPSCALE, ID_STRETCH, ID_SMOOTH, ID_FRAMESKIP, ID_PAL,
+   ID_AUDIO, ID_VOLUME, ID_UPSCALE, ID_STRETCH, ID_SMOOTH, ID_FRAMESKIP, ID_FILTER, ID_PAL,
    ID_REBIND, ID_EMULATED, ID_BUTTON
 };
 
@@ -127,13 +127,18 @@ static void make_rows(void)
       else
          snprintf(text, sizeof(text), "Video Upscaling: %dx", scale);
       add(ROW_EDIT, ID_UPSCALE, NULL, text, "(Done by the GPU)");
+      add(ROW_EDIT, ID_FILTER, NULL,
+          settings.filter == FILTER_OFF ? "Filter: Off"
+          : settings.filter == FILTER_CRT ? "Filter: CRT"
+          : "Filter: Curved CRT", "");
       add(ROW_EDIT, ID_FRAMESKIP, NULL,
           settings.frameskip == FRAMESKIP_OFF ? "Frameskip: Off"
           : settings.frameskip == FRAMESKIP_1 ? "Frameskip: 1"
           : settings.frameskip == FRAMESKIP_2 ? "Frameskip: 2"
           : "Frameskip: Auto", "");
       add(ROW_SWITCH, ID_STRETCH, &settings.stretch, "Stretch to 16:9", "");
-      add(ROW_SWITCH, ID_SMOOTH, &settings.smooth, "Smooth Picture", "");
+      add(ROW_SWITCH, ID_SMOOTH, &settings.smooth, "Smooth Picture",
+          settings.filter ? "(The CRT filter does this)" : "");
       add(ROW_SWITCH, ID_PAL, &settings.pal, "PAL Console (50 Hz)", next);
    }
    else
@@ -291,6 +296,7 @@ static void picked(int n)
       case ID_VOLUME:   settings.volume = 100 - n * 10; break;
       case ID_UPSCALE:  settings.upscale = n + 1; break;
       case ID_FRAMESKIP: settings.frameskip = n; break;
+      case ID_FILTER:   settings.filter = n; break;
       case ID_REBIND:   rebind_type = n; break;
       case ID_EMULATED:
          settings.pad_type = n;
@@ -332,6 +338,12 @@ static void edit(int id)
          choice("2x", settings.upscale >= 2);
          if (max_upscale() >= 3)
             choice("3x", settings.upscale == 3);
+         break;
+      case ID_FILTER:
+         open_popup(id, "Filter");
+         choice("Off", settings.filter == FILTER_OFF);
+         choice("CRT", settings.filter == FILTER_CRT);
+         choice("Curved CRT", settings.filter == FILTER_CURVED);
          break;
       case ID_FRAMESKIP:
          open_popup(id, "Frameskip");

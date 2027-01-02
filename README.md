@@ -28,6 +28,7 @@ It is a fork of [libretro/virtualjaguar-libretro](https://github.com/libretro/vi
 - TV only, GamePad only, or TV + GamePad
 - On-screen number pad on the GamePad in TV + GamePad mode, with keys that light up when touched
 - 2x and 3x upscaling (up to 2x in GamePad mode), 16:9 stretch and a smooth filter
+- CRT filters, flat or curved, with scanlines and blur
 - Frameskip: off, 1, 2 or automatic
 
 **Controls**

@@ -6,6 +6,7 @@
 
 enum { DISPLAY_GAMEPAD, DISPLAY_TV, DISPLAY_BOTH };
 enum { FRAMESKIP_OFF, FRAMESKIP_1, FRAMESKIP_2, FRAMESKIP_AUTO };
+enum { FILTER_OFF, FILTER_CRT, FILTER_CURVED };
 enum { POWERPAD, PRO_CONTROLLER, PAD_TYPES };
 
 #define JAG_BUTTONS 21                /* BUTTON_U .. BUTTON_PAUSE */
@@ -15,7 +16,7 @@ struct settings
 {
    int  display, ask_display;
    int  upscale, smooth, stretch;     /* upscale: 1 to 3 */
-   int  frameskip;
+   int  frameskip, filter;
    int  audio, volume;                /* volume: 0 to 100 */
    int  show_fps, jit, second_core, fast_blitter, pal, download_covers;
    int  pad_type;

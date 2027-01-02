@@ -140,6 +140,7 @@ static const struct { const char *key; int *value, low, high; } numbers[] = {
    { "smooth", &settings.smooth, 0, 1 },
    { "stretch", &settings.stretch, 0, 1 },
    { "frameskip", &settings.frameskip, 0, FRAMESKIP_AUTO },
+   { "filter", &settings.filter, 0, FILTER_CURVED },
    { "audio", &settings.audio, 0, 1 },
    { "volume", &settings.volume, 0, 100 },
    { "show_fps", &settings.show_fps, 0, 1 },

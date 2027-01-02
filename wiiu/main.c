@@ -1,5 +1,6 @@
 /* Virtual Jaguar for Wii U: a small frontend around the libretro core. */
 #include "covers.h"
+#include "crt.h"
 #include "games_db.h"
 #include "menu.h"
 #include "platform.h"
@@ -17,7 +18,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 
-#define VERSION      "v0.7.1"
+#define VERSION      "v0.8.0"
 #define SCREEN_W     1280
 #define SCREEN_H     720
 #define MAX_GAMES    512
@@ -900,8 +901,8 @@ static void draw_game(void)
 {
    SDL_Rect src, dst;
    SDL_Texture *picture;
-   SDL_ScaleMode mode = settings.smooth ? SDL_ScaleModeLinear
-                                        : SDL_ScaleModeNearest;
+   SDL_ScaleMode mode = settings.smooth || settings.filter
+                        ? SDL_ScaleModeLinear : SDL_ScaleModeNearest;
    SDL_ScaleMode now;
 
    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
@@ -922,7 +923,9 @@ static void draw_game(void)
    dst.h = SCREEN_H;
    dst.x = (SCREEN_W - dst.w) / 2;
    dst.y = 0;
-   SDL_RenderCopy(renderer, picture, &src, &dst);
+   if (!settings.filter || !crt_draw(renderer, picture, &src, (int)frame_h, &dst,
+                                     settings.filter == FILTER_CURVED))
+      SDL_RenderCopy(renderer, picture, &src, &dst);
    if (settings.show_fps && state == STATE_GAME)
    {
       char text[32];
@@ -1200,10 +1203,12 @@ static void open_settings(int from)
 /* Puts what was changed into effect. */
 static void close_settings(void)
 {
-   log_line("settings: %s, upscaling %dx%s%s, sound %d%%, jit %d, second core "
+   log_line("settings: %s, upscaling %dx%s%s%s, sound %d%%, jit %d, second core "
             "%d, fast blitter %d, pal %d, %s, SD/%s",
             display_name(settings.display), settings.upscale,
             settings.smooth ? ", smooth" : "",
+            settings.filter == FILTER_CRT ? ", CRT" :
+            settings.filter ? ", curved CRT" : "",
             settings.stretch ? ", 16:9" : "",
             settings.audio ? settings.volume : 0, settings.jit,
             settings.second_core, settings.fast_blitter, settings.pal,
@@ -1597,6 +1602,7 @@ int main(int argc, char **argv)
    if (audio_device)
       SDL_CloseAudioDevice(audio_device);
    ui_stop();
+   crt_stop();
    if (large_texture)
       SDL_DestroyTexture(large_texture);
    if (pad_renderer)
