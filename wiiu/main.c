@@ -18,7 +18,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 
-#define VERSION      "v0.9.0"
+#define VERSION      "v0.9.1"
 #define SCREEN_W     1280
 #define SCREEN_H     720
 #define MAX_GAMES    512

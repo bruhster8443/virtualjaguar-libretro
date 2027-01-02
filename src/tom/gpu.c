@@ -3354,6 +3354,9 @@ static INLINE void gpu_rest_step(uint16_t op)
 #define REST_PC        gpu_pc
 #define REST_REG       gpu_reg
 #define REST_ALT       gpu_alternate_reg
+#define REST_BANK0     gpu_reg_bank_0
+#define REST_BANK1     gpu_reg_bank_1
+#define REST_ADMITTED(idx) gpu_idle_op_admitted(idx)
 #define REST_Z         gpu_flag_z
 #define REST_N         gpu_flag_n
 #define REST_C         gpu_flag_c
@@ -3461,7 +3464,7 @@ static int32_t GPUIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 				if (cycles > cost && !gpuFlagsRetireDelay)
 				{
 					int32_t last, over;
-					n = gpu_rest_record(head, jrAddr);
+					n = gpu_rest_record(head, jrAddr, NULL);
 					if (n)
 					{
 						idleProbeStage = 0;
@@ -3579,6 +3582,24 @@ static int32_t GPUIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 	{
 		gpu_idle_memo_reject(head, jrAddr);
 		return cycles;
+	}
+
+	/* Remember it, for the slices to come. */
+	if (cycles > cost && !gpuFlagsRetireDelay)
+	{
+		int32_t last, over;
+		n = gpu_rest_record(head, jrAddr, delta);
+		if (n)
+		{
+			cycles -= n;
+			if (cycles > 0 && gpu_rest_run(0, cycles, &last, &over))
+			{
+				gpuExecSliceRemaining = last;
+				gpu_idle_skip_fires++;
+				return over;
+			}
+			return cycles;
+		}
 	}
 
 	/* Always leave one full iteration to execute normally. */
@@ -3767,14 +3788,15 @@ void GPUExec(int32_t cycles)
       idleSkipActive = 0;
 #endif
    /* Still waiting where the last slice left it? (risc_rest.h) */
-   if (gpu_rest.at >= 0 && idleSkipActive && !hazOn && !gpuFlagsRetireDelay
+   if (idleSkipActive && !hazOn && !gpuFlagsRetireDelay
 #ifdef VJ_TRACE
          && !gpu_busy_armed
 #endif
          && !hotspotActive && GPU_RUNNING)
    {
       int32_t last, over;
-      if (gpu_rest_run(gpu_rest.at, cycles, &last, &over))
+      if (gpu_rest.at >= 0
+            && gpu_rest_run(gpu_rest.at, cycles, &last, &over))
       {
          gpuExecSliceRemaining = last;
 #ifdef VJ_RISC_JIT
@@ -3782,6 +3804,8 @@ void GPUExec(int32_t cycles)
 #endif
          cycles = 0;
       }
+      else
+         cycles = gpu_rest_jump_loop(cycles);
    }
    /* Probe + reject memo are re-derived from scratch every call, so
     * nothing here reaches a savestate and nothing survives a slice. */

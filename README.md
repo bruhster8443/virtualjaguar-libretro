@@ -84,15 +84,15 @@ If the screen stays black because of the chosen display mode, hold any button wh
 
 ## Performance
 
-Measured on a Wii U with v0.6.0:
+Measured on a Wii U with v0.9.0:
 
 | Game | FPS in gameplay |
 | --- | --- |
 | Rayman | about 60 |
-| Super Burnout | 55–60 |
-| Atari Karts | about 34 |
-| Alien vs Predator | 27–39 |
-| Doom | 25–35 |
+| Super Burnout | mostly 55–60 |
+| Atari Karts | 40–42 |
+| Alien vs Predator | mostly 50–60 (frame skip on) |
+| Doom | mostly 35–50 (frame skip on) |
 
 ## Building
 

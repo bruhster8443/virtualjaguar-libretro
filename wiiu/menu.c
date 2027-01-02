@@ -112,8 +112,8 @@ static void make_rows(void)
           in_game ? next : "(Off is very slow)");
       add(ROW_SWITCH, ID_CORE, &settings.second_core, "Draw on a Second Core",
           in_game ? next : "(Faster)");
-      add(ROW_SWITCH, ID_BLITTER, &settings.fast_blitter, "Fast Blitter",
-          "(May cause glitches)");
+      add(ROW_SWITCH, ID_BLITTER, &settings.fast_blitter, "Old Blitter",
+          "(Often slower, less exact)");
    }
    else if (tab == TAB_AV)
    {

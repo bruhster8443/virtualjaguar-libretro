@@ -168,7 +168,12 @@ static DSP_NOINLINE void DSP_UNTIMED_NAME(int32_t cycles)
 #endif
 			cycles = 0;
 		}
+		else
+			cycles = dsp_rest_jump_loop(cycles);
 	}
+	else if (idleSkipActive && !IMASKCleared && !dspFlagsRetireDelay
+	         && DSP_RUNNING)
+		cycles = dsp_rest_jump_loop(cycles);
 #endif
 	/* Probe + reject memo are re-derived from scratch every call, so
 	 * nothing here reaches a savestate and nothing survives a slice. */

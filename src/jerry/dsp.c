@@ -2778,6 +2778,9 @@ static INLINE void dsp_rest_step(uint16_t op)
 #define REST_PC        dsp_pc
 #define REST_REG       dsp_reg
 #define REST_ALT       dsp_alternate_reg
+#define REST_BANK0     dsp_reg_bank_0
+#define REST_BANK1     dsp_reg_bank_1
+#define REST_ADMITTED(idx) dsp_idle_op_admitted(idx)
 #define REST_Z         dsp_flag_z
 #define REST_N         dsp_flag_n
 #define REST_C         dsp_flag_c
@@ -2900,7 +2903,7 @@ static int32_t DSPIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 				if (cycles > cost)
 				{
 					int32_t last, over;
-					n = dsp_rest_record(head, jrAddr);
+					n = dsp_rest_record(head, jrAddr, NULL);
 					if (n)
 					{
 						idleProbeStage = 0;
@@ -3069,6 +3072,24 @@ static int32_t DSPIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 	{
 		dsp_idle_memo_reject(head, jrAddr);
 		return cycles;
+	}
+
+	/* Remember it, for the slices to come. */
+	if (cycles > cost)
+	{
+		int32_t last, over;
+		n = dsp_rest_record(head, jrAddr, delta);
+		if (n)
+		{
+			cycles -= n;
+			if (cycles > 0 && dsp_rest_run(0, cycles, &last, &over))
+			{
+				dspExecRemaining = last;
+				dsp_idle_skip_fires++;
+				return over;
+			}
+			return cycles;
+		}
 	}
 
 	/* Always leave one full iteration to execute normally. */
@@ -4327,9 +4348,9 @@ INLINE static void dsp_opcode_mmult(void)
          int16_t b;
 
          if (i&0x01)
-            a=(int16_t)((dsp_reg_bank_1[dsp_opcode_first_parameter + (i>>1)]>>16)&0xffff);
+            a=(int16_t)((dsp_reg_bank_1[(dsp_opcode_first_parameter + (i>>1)) & 0x1F]>>16)&0xffff);
          else
-            a=(int16_t)(dsp_reg_bank_1[dsp_opcode_first_parameter + (i>>1)]&0xffff);
+            a=(int16_t)(dsp_reg_bank_1[(dsp_opcode_first_parameter + (i>>1)) & 0x1F]&0xffff);
          b=((int16_t)DSPReadWord(addr + 2, DSP));
          accum += a*b;
          addr = 0xF1B000 | ((addr + 4) & 0xFFC);
@@ -4343,9 +4364,9 @@ INLINE static void dsp_opcode_mmult(void)
          int16_t b;
 
          if (i&0x01)
-            a=(int16_t)((dsp_reg_bank_1[dsp_opcode_first_parameter + (i>>1)]>>16)&0xffff);
+            a=(int16_t)((dsp_reg_bank_1[(dsp_opcode_first_parameter + (i>>1)) & 0x1F]>>16)&0xffff);
          else
-            a=(int16_t)(dsp_reg_bank_1[dsp_opcode_first_parameter + (i>>1)]&0xffff);
+            a=(int16_t)(dsp_reg_bank_1[(dsp_opcode_first_parameter + (i>>1)) & 0x1F]&0xffff);
          b=((int16_t)DSPReadWord(addr + 2, DSP));
          accum += a*b;
          addr = 0xF1B000 | ((addr + 4 * count) & 0xFFC);
@@ -5092,9 +5113,9 @@ INLINE static void DSP_mmult(void)
          int16_t b;
 
 			if (i&0x01)
-				a=(int16_t)((dsp_reg_bank_1[dsp_opcode_first_parameter + (i>>1)]>>16)&0xffff);
+				a=(int16_t)((dsp_reg_bank_1[(dsp_opcode_first_parameter + (i>>1)) & 0x1F]>>16)&0xffff);
 			else
-				a=(int16_t)(dsp_reg_bank_1[dsp_opcode_first_parameter + (i>>1)]&0xffff);
+				a=(int16_t)(dsp_reg_bank_1[(dsp_opcode_first_parameter + (i>>1)) & 0x1F]&0xffff);
 			b=((int16_t)DSPReadWord(addr + 2, DSP));
 			accum += a*b;
 			addr = 0xF1B000 | ((addr + 4) & 0xFFC);
@@ -5108,9 +5129,9 @@ INLINE static void DSP_mmult(void)
          int16_t b;
 
 			if (i&0x01)
-				a=(int16_t)((dsp_reg_bank_1[dsp_opcode_first_parameter + (i>>1)]>>16)&0xffff);
+				a=(int16_t)((dsp_reg_bank_1[(dsp_opcode_first_parameter + (i>>1)) & 0x1F]>>16)&0xffff);
 			else
-				a=(int16_t)(dsp_reg_bank_1[dsp_opcode_first_parameter + (i>>1)]&0xffff);
+				a=(int16_t)(dsp_reg_bank_1[(dsp_opcode_first_parameter + (i>>1)) & 0x1F]&0xffff);
 			b=((int16_t)DSPReadWord(addr + 2, DSP));
 			accum += a*b;
 			addr = 0xF1B000 | ((addr + 4 * count) & 0xFFC);

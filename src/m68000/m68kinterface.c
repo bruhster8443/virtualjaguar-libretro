@@ -21,6 +21,10 @@
 #include "../core/vjag_memory.h"
 #include "../core/vjtrace.h"
 #include "../core/bus_arbiter.h"
+#include "../core/bus_trace.h"
+#include "../core/jaguar.h"
+#include "../core/settings.h"
+#include "../debug/gdbstub.h"
 
 // Exception Vectors handled by emulation
 #define EXCEPTION_BUS_ERROR                2 /* This one is not emulated! */
@@ -518,8 +522,242 @@ static int m68k_took_jump(uint16_t opcode, uint32_t pc0, uint32_t pc1, int taken
 	return pc1 < pc0 || pc1 > pc0 + 10;
 }
 
+/* ---- waiting loops ------------------------------------------------------ */
+
+/* A game waits for its interrupt handler or a coprocessor in a loop of two or
+ * three instructions that reads a word of main RAM and branches back.  Nothing
+ * else runs within a slice, so the loop cannot end in one: once a pass has left
+ * every register and flag as it was, where the slice ends is arithmetic.  A
+ * slice is only a handful of passes long, so the loop is remembered between
+ * them; each compares all it depends on with the record.  The same idea as
+ * risc_rest.h. */
+
+#define REST_STEPS 9             /* instructions of a pass, and one more */
+
+static struct
+{
+   int      ready, at, steps;    /* at: where the last slice ended, or -1 */
+   uint32_t head, refused;
+   int      bytes, words;
+   uint8_t  code[32];
+   uint32_t from[REST_STEPS];    /* the bytes read: where... */
+   uint8_t  size[REST_STEPS], read[REST_STEPS][4];     /* ...and what */
+   struct
+   {
+      uint32_t pc, regs[16], flags[5];
+      int32_t  cycles;
+   } pos[REST_STEPS];
+} m68k_rest;
+
+static void m68k_rest_flags(uint32_t *f)
+{
+   f[0] = regs.c;
+   f[1] = regs.z;
+   f[2] = regs.n;
+   f[3] = regs.v;
+   f[4] = regs.x;
+}
+
+static int m68k_rest_matches(int at)
+{
+   uint32_t f[5];
+   int i;
+
+   if (regs.pc != m68k_rest.pos[at].pc
+         || memcmp(regs.regs, m68k_rest.pos[at].regs, sizeof(regs.regs)))
+      return 0;
+   m68k_rest_flags(f);
+   if (memcmp(f, m68k_rest.pos[at].flags, sizeof(f)))
+      return 0;
+   for (i = 0; i < m68k_rest.words; i++)
+      if (memcmp(jaguarMainRAM + m68k_rest.from[i], m68k_rest.read[i],
+               m68k_rest.size[i]))
+         return 0;
+   /* Code in the cartridge stays as it is. */
+   return m68k_rest.head >= 0x800000
+       || !memcmp(jaguarMainRAM + m68k_rest.head, m68k_rest.code,
+             m68k_rest.bytes);
+}
+
+/* Spends the rest of the slice in the recorded loop, if the 68000 is in state
+ * `at` of it. */
+static int m68k_rest_run(int at)
+{
+   int32_t total, left;
+   int end;
+
+   if (!m68k_rest.ready || at < 0 || !m68k_rest_matches(at))
+      return 0;
+   total = m68k_rest.pos[m68k_rest.steps].cycles;
+   left  = (m68k_rest.pos[at].cycles + regs.remainingCycles) % total;
+   for (end = 0; m68k_rest.pos[end].cycles < left; end++) { }
+   regs.remainingCycles = left - m68k_rest.pos[end].cycles;
+   if (end == m68k_rest.steps)
+      end = 0;
+   regs.pc = m68k_rest.pos[end].pc;
+   memcpy(regs.regs, m68k_rest.pos[end].regs, sizeof(regs.regs));
+   regs.c = m68k_rest.pos[end].flags[0];
+   regs.z = m68k_rest.pos[end].flags[1];
+   regs.n = m68k_rest.pos[end].flags[2];
+   regs.v = m68k_rest.pos[end].flags[3];
+   regs.x = m68k_rest.pos[end].flags[4];
+   m68k_rest.at = end;
+   return 1;
+}
+
+/* The length of an instruction that may be in such a loop, or 0.  If it reads
+ * memory, *from is where and *size how much. */
+static int m68k_rest_decode(uint32_t pc, uint32_t *from, int *size)
+{
+   uint32_t op = m68k_read_memory_16(pc), ea = op & 0x3F;
+   int length = 2, log = (op >> 6) & 3;
+
+   *size = 0;
+   if (op == 0x4E71)                                  /* nop */
+      return 2;
+   if ((op & 0xF000) == 0x6000 && (op & 0xFF00) != 0x6100
+         && (op & 0xFF) != 0 && (op & 0xFF) != 0xFF)  /* bcc.s */
+      return 2;
+   if ((op & 0xFF00) == 0x4A00 && log != 3) { }       /* tst */
+   else if (((op & 0xF000) == 0xB000 || (op & 0xF000) == 0xC000
+            || (op & 0xF000) == 0x8000) && (op & 0x100) == 0
+         && log != 3) { }                             /* cmp, and, or to Dn */
+   else if ((op & 0xC1C0) == 0x0000 && (op & 0x3000)) /* move to Dn */
+      log = (op >> 12) == 1 ? 0 : (op >> 12) == 3 ? 1 : 2;
+   else if ((op & 0xFFC0) == 0x0800)                  /* btst #n */
+   {
+      length = 4;
+      log = 0;
+   }
+   else if ((op & 0xF1C0) == 0x0100)                  /* btst Dn */
+      log = 0;
+   else if ((op & 0xFF00) == 0x0C00 && log != 3)      /* cmpi */
+      length = log == 2 ? 6 : 4;
+   else if ((op & 0xFF38) == 0x0200 && log != 3)      /* andi to Dn */
+      return log == 2 ? 6 : 4;
+   else
+      return 0;
+   switch (ea >> 3)
+   {
+      case 0:
+         return length;
+      case 2:
+         *from = regs.regs[8 + (ea & 7)];
+         break;
+      case 5:
+         *from = regs.regs[8 + (ea & 7)]
+               + (int32_t)(int16_t)m68k_read_memory_16(pc + length);
+         length += 2;
+         break;
+      case 7:
+         if ((ea & 7) == 0)
+         {
+            *from = (uint32_t)(int32_t)(int16_t)m68k_read_memory_16(pc + length);
+            length += 2;
+         }
+         else if ((ea & 7) == 1)
+         {
+            *from = m68k_read_memory_32(pc + length);
+            length += 4;
+         }
+         else
+            return 0;
+         break;
+      default:
+         return 0;
+   }
+   *from &= 0xFFFFFF;
+   *size  = 1 << log;
+   return *from + *size <= 0x200000 ? length : 0;
+}
+
+/* After a branch back: is this a loop to wait in?  Runs a pass, if so, and the
+ * rest of the slice. */
+static void m68k_rest_begin(uint32_t branch)
+{
+   uint32_t head = regs.pc, pc, from;
+   int32_t  cycles = 0;
+   int      i, length, size;
+
+   if (m68k_rest.ready && m68k_rest.head == head && m68k_rest_run(0))
+      return;
+   if (head == m68k_rest.refused
+         || !(branch + 2 <= 0x200000
+            || (head >= 0x800000 && branch < 0xDFF000
+               && JaguarCartReadsPlain())))
+      return;
+   m68k_rest.ready = 0;
+   m68k_rest.at    = -1;
+   m68k_rest.head  = head;
+   m68k_rest.words = 0;
+   m68k_rest.bytes = (int)(branch + 2 - head);
+   m68k_rest.refused = head;
+   for (pc = head, i = 0; pc <= branch; pc += length, i++)
+   {
+      if (i == REST_STEPS - 1
+            || !(length = m68k_rest_decode(pc, &from, &size)))
+         return;
+      if (!size)
+         continue;
+      m68k_rest.from[m68k_rest.words] = from;
+      m68k_rest.size[m68k_rest.words] = (uint8_t)size;
+      memcpy(m68k_rest.read[m68k_rest.words++], jaguarMainRAM + from, size);
+   }
+   if (pc != branch + 2)
+      return;
+   m68k_rest.refused = 0xFFFFFFFF;
+   if (head < 0x200000)
+      memcpy(m68k_rest.code, jaguarMainRAM + head, m68k_rest.bytes);
+   for (i = 0; i < REST_STEPS; i++)
+   {
+      uint32_t opcode;
+      int32_t  took;
+
+      m68k_rest.pos[i].pc     = regs.pc;
+      m68k_rest.pos[i].cycles = cycles;
+      memcpy(m68k_rest.pos[i].regs, regs.regs, sizeof(regs.regs));
+      m68k_rest_flags(m68k_rest.pos[i].flags);
+      if (i && regs.pc == head)
+      {
+         m68k_rest.steps = i;
+         m68k_rest.ready = 1;
+         /* A register the loop loads is settled only after the first pass;
+          * the next branch back finds it so. */
+         if (!m68k_rest_matches(0))
+            m68k_rest.ready = 0;
+         if (m68k_rest.ready && regs.remainingCycles > 0)
+            m68k_rest_run(0);
+         return;
+      }
+      if (i == REST_STEPS - 1 || regs.pc < head || regs.pc > branch
+            || regs.remainingCycles <= 0)
+         return;
+      opcode = m68k_read_memory_16(regs.pc);
+      took   = (int32_t)(*cpuFunctionTable[opcode])(opcode);
+      regs.remainingCycles -= took;
+      cycles += took;
+   }
+}
+
+/* Modes in which every instruction has to be seen. */
+static int m68k_rest_allowed(void)
+{
+   return vjs.riscIdleSkip && !m68kChargeJumps && !busArbiter.enabled
+       && !regs.spcflags && !checkForIRQToHandle && !busTraceActive
+       && !(regs.intLevel > regs.intmask) && !regs.interruptCycles
+#ifdef VJ_TRACE
+       && !vjtrace_armed && !vjtrace_nwatch
+#endif
+#ifndef VJ_GDB_STUB_DISABLE_HOOKS
+       && !gdbArmed68K
+#endif
+       ;
+}
+
 int m68k_execute(int num_cycles)
 {
+	int resting;
+
 	if (regs.stopped)
 	{
 		regs.remainingCycles = 0;	// int32_t
@@ -533,6 +771,11 @@ int m68k_execute(int num_cycles)
 
 	regs.remainingCycles -= regs.interruptCycles;
 	regs.interruptCycles = 0;
+
+	resting = m68k_rest_allowed();
+	if (resting && m68k_rest.at >= 0 && regs.remainingCycles > 0
+	    && m68k_rest_run(m68k_rest.at))
+		return initialCycles - regs.remainingCycles;
 
 	/* Main loop.  Keep going until we run out of clock cycles */
 	do
@@ -600,8 +843,19 @@ int m68k_execute(int num_cycles)
 		}
 		else
 		{
+			uint32_t pc = regs.pc;
 			opcode = get_iword(0);
 			cycles = (int32_t)(*cpuFunctionTable[opcode])(opcode);
+			/* Taken branches a few words back.  An interrupt raised or a
+			 * mode changed by the instruction itself: not now. */
+			if ((opcode & 0xF080) == 0x6080 && resting
+			    && pc - regs.pc - 1 < 31 && m68k_rest_allowed())
+			{
+				regs.remainingCycles -= cycles;
+				if (regs.remainingCycles > 0)
+					m68k_rest_begin(pc);
+				continue;
+			}
 		}
 		regs.remainingCycles -= cycles;
 	}
