@@ -39,13 +39,14 @@ add_custom_command(OUTPUT ${CORE_LIB}
 add_custom_target(core_lib DEPENDS ${CORE_LIB})
 
 add_executable(virtualjaguar_wiiu main.c logger.c platform_wiiu.c ui.c
-  covers.c games_db.c ${COMMON_SOURCES})
+  covers.c games_db.c menu.c settings.c ${COMMON_SOURCES})
 set_source_files_properties(ui.c PROPERTIES COMPILE_DEFINITIONS
   "FONT_FILE=\"${CMAKE_CURRENT_SOURCE_DIR}/assets/PressStart2P-Regular.ttf\""
   OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/PressStart2P-Regular.ttf)
 add_dependencies(virtualjaguar_wiiu core_lib)
 target_include_directories(virtualjaguar_wiiu PRIVATE
-  ${COMM}/include ${ROOT}/src/core ${ROOT}/src/tom ${SDL_INCLUDE_DIRS})
+  ${COMM}/include ${ROOT}/src/core ${ROOT}/src/tom ${ROOT}/src/jerry
+  ${SDL_INCLUDE_DIRS})
 target_compile_options(virtualjaguar_wiiu PRIVATE -O2 -Wall ${SDL_CFLAGS_OTHER})
 target_link_libraries(virtualjaguar_wiiu
   ${CORE_LIB} ${SDL_STATIC_LDFLAGS} m)

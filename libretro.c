@@ -5022,7 +5022,13 @@ static void update_input(void)
       }
    }
 
-   if (enable_alt_inputs)
+   if (joypadDirectOn)
+   {
+      for (i = 0; i <= BUTTON_LAST; i++)
+         if ((joypadDirect >> i) & 1)
+            joypad0Buttons[i] = 0xff;
+   }
+   else if (enable_alt_inputs)
    {
       int16_t analog_val[2][4];
 

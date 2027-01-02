@@ -21,28 +21,39 @@ __asm__(
    ".text\n");
 extern const unsigned char vj_font_start[], vj_font_end[];
 
-static SDL_Renderer *renderer;
-static TTF_Font *fonts[2];
-
-static struct
-{
-   char str[96];
-   int size, w, h;
-   Uint32 used;
-   SDL_Texture *texture;
-} texts[MAX_TEXTS];
+#define FONTS 4
+static const int sizes[FONTS] = { TEXT_TINY, TEXT_SMALL, TEXT_LARGE, TEXT_HUGE };
+static TTF_Font *fonts[FONTS];
 static Uint32 clock_now;
 
-static struct { int radius; SDL_Texture *texture; } discs[MAX_DISCS];
+/* Textures belong to the renderer that made them. */
+static struct screen
+{
+   SDL_Renderer *target;
+   struct
+   {
+      char str[96];
+      int size, w, h;
+      Uint32 used;
+      SDL_Texture *texture;
+   } text_cache[MAX_TEXTS];
+   struct { int radius; SDL_Texture *texture; } disc_cache[MAX_DISCS];
+} screens[2], *on = screens;
+#define renderer (on->target)
+#define texts    (on->text_cache)
+#define discs    (on->disc_cache)
 
 int ui_start(SDL_Renderer *r)
 {
-   static const int sizes[2] = { TEXT_SMALL, TEXT_LARGE };
    int i;
+   on = screens[0].target ? &screens[1] : &screens[0];
    renderer = r;
-   for (i = 0; i < 2; i++)
+   for (i = 0; i < FONTS; i++)
    {
-      SDL_RWops *data = SDL_RWFromConstMem(vj_font_start,
+      SDL_RWops *data;
+      if (fonts[i])
+         continue;
+      data = SDL_RWFromConstMem(vj_font_start,
             (int)(vj_font_end - vj_font_start));
       if (!data || !(fonts[i] = TTF_OpenFontRW(data, 1, sizes[i])))
          return 0;
@@ -50,21 +61,31 @@ int ui_start(SDL_Renderer *r)
    return 1;
 }
 
+void ui_use(SDL_Renderer *r)
+{
+   on = screens[1].target == r ? &screens[1] : &screens[0];
+}
+
 void ui_stop(void)
 {
    int i;
-   for (i = 0; i < MAX_TEXTS; i++)
-      if (texts[i].texture)
-         SDL_DestroyTexture(texts[i].texture);
-   for (i = 0; i < MAX_DISCS; i++)
-      if (discs[i].texture)
-         SDL_DestroyTexture(discs[i].texture);
-   memset(texts, 0, sizeof(texts));
-   memset(discs, 0, sizeof(discs));
-   for (i = 0; i < 2; i++)
+   for (on = screens; on < screens + 2; on++)
+   {
+      for (i = 0; i < MAX_TEXTS; i++)
+         if (texts[i].texture)
+            SDL_DestroyTexture(texts[i].texture);
+      for (i = 0; i < MAX_DISCS; i++)
+         if (discs[i].texture)
+            SDL_DestroyTexture(discs[i].texture);
+   }
+   memset(screens, 0, sizeof(screens));
+   on = screens;
+   for (i = 0; i < FONTS; i++)
+   {
       if (fonts[i])
          TTF_CloseFont(fonts[i]);
-   fonts[0] = fonts[1] = NULL;
+      fonts[i] = NULL;
+   }
 }
 
 static void set_colour(Uint32 c, int alpha)
@@ -207,8 +228,10 @@ static int find_text(const char *str, int size)
 {
    static const SDL_Color white = { 255, 255, 255, 255 };
    SDL_Surface *surface;
-   int i, oldest = 0;
+   int i, oldest = 0, font = 0;
 
+   while (font < FONTS - 1 && sizes[font] != size)
+      font++;
    clock_now++;
    for (i = 0; i < MAX_TEXTS; i++)
    {
@@ -227,7 +250,7 @@ static int find_text(const char *str, int size)
    texts[i].texture = NULL;
    texts[i].used = 0;
    if (!str[0] || strlen(str) >= sizeof(texts[i].str)
-       || !(surface = TTF_RenderUTF8_Blended(fonts[size == TEXT_LARGE], str,
+       || !(surface = TTF_RenderUTF8_Blended(fonts[font], str,
                                              white)))
       return -1;
    texts[i].texture = SDL_CreateTextureFromSurface(renderer, surface);
@@ -264,8 +287,8 @@ void ui_text(const char *str, int size, int cx, int cy, int max_w,
    char cut[96];
    int room = max_w / size, n = 0, i = 0;
 
-   if (room > 30)
-      room = 30;                         /* even if each takes three bytes */
+   if (room > 90)
+      room = 90;
    while (str[i])                        /* count letters, not bytes */
       if ((str[i++] & 0xC0) != 0x80)
          n++;
@@ -326,4 +349,18 @@ int ui_text_block(const char *str, int size, int cx, int cy, int max_w,
       put_text(lines[i], size, cx,
                cy - (count - 1) * line_height / 2 + i * line_height, 1, colour);
    return count;
+}
+
+void ui_button(const char *label, int size, int x, int y, int w, int h,
+               int radius, int chosen)
+{
+   if (chosen)
+   {
+      ui_round(x - 3, y - 3, w + 6, h + 6, radius + 3, UI_BRIGHT);
+      ui_round(x + 2, y + 2, w - 4, h - 4, radius - 2, UI_RED);
+   }
+   else
+      ui_round(x, y, w, h, radius, UI_RED);
+   if (label[0])
+      ui_text(label, size, x + w / 2, y + h / 2, w - 20, UI_WHITE);
 }

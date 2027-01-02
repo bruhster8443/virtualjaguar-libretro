@@ -13,6 +13,11 @@
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <coreinit/memory.h>
+#include <gx2/display.h>
+#include <gx2/event.h>
+#include <gx2/mem.h>
+#include <gx2/state.h>
+#include <gx2/swap.h>
 #include <padscore/kpad.h>
 #include <padscore/wpad.h>
 #include <sysapp/launch.h>
@@ -25,9 +30,10 @@
 
 #define STICK_DEADZONE 0.5f
 
-static char rom_dir[512];
+static char sd_root[256];
 static char data_dir[512];
 static uint32_t drc_held;
+static int touch_held, touch_x, touch_y;
 static uint32_t pro_held[4];
 
 typedef struct { uint32_t from, to; } map_t;
@@ -52,14 +58,17 @@ static uint32_t stick(float x, float y)
    return out;
 }
 
+static uint32_t right_stick(float x, float y)
+{
+   uint32_t dir = stick(x, y);     /* UP to RIGHT are bits 0 to 3 */
+   return dir * PAD_RUP;
+}
+
 void plat_init(void)
 {
-   const char *sd;
-
    WHBMountSdCard();
-   sd = WHBGetSdCardMountPath();
-   snprintf(rom_dir, sizeof(rom_dir), "%s/roms/jaguar", sd);
-   snprintf(data_dir, sizeof(data_dir), "%s/virtualjaguar", sd);
+   snprintf(sd_root, sizeof(sd_root), "%s", WHBGetSdCardMountPath());
+   snprintf(data_dir, sizeof(data_dir), "%s/virtualjaguar", sd_root);
    mkdir(data_dir, 0777);
 
    KPADInit();
@@ -105,11 +114,25 @@ uint32_t plat_buttons(void)
    /* "No samples" means nothing changed, so keep the last state. */
    if (VPADRead(VPAD_CHAN_0, &drc, 1, &drc_error) > 0 &&
        drc_error == VPAD_READ_SUCCESS)
+   {
       drc_held = translate(drc.hold, drc_map,
                            sizeof(drc_map) / sizeof(drc_map[0])) |
-                 stick(drc.leftStick.x, drc.leftStick.y);
+                 stick(drc.leftStick.x, drc.leftStick.y) |
+                 right_stick(drc.rightStick.x, drc.rightStick.y);
+      touch_held = drc.tpNormal.touched != 0;
+      if (touch_held && drc.tpNormal.validity == VPAD_VALID)
+      {
+         VPADTouchData at;
+         VPADGetTPCalibratedPoint(VPAD_CHAN_0, &at, &drc.tpNormal);
+         touch_x = at.x;
+         touch_y = at.y;
+      }
+   }
    else if (drc_error == VPAD_READ_INVALID_CONTROLLER)
+   {
       drc_held = 0;
+      touch_held = 0;
+   }
    out = drc_held;
 
    for (chan = 0; chan < 4; chan++)
@@ -121,7 +144,9 @@ uint32_t plat_buttons(void)
           error == KPAD_ERROR_OK && pad.extensionType == WPAD_EXT_PRO_CONTROLLER)
          pro_held[chan] = translate(pad.pro.hold, pro_map,
                                     sizeof(pro_map) / sizeof(pro_map[0])) |
-                          stick(pad.pro.leftStick.x, pad.pro.leftStick.y);
+                          stick(pad.pro.leftStick.x, pad.pro.leftStick.y) |
+                          right_stick(pad.pro.rightStick.x,
+                                      pad.pro.rightStick.y);
       else if (error != KPAD_ERROR_OK && error != KPAD_ERROR_NO_SAMPLES)
          pro_held[chan] = 0;
       out |= pro_held[chan];
@@ -139,7 +164,41 @@ void plat_quit_to_system(void)
    SYSLaunchMenu();
 }
 
-const char *plat_rom_dir(void)  { return rom_dir; }
+int plat_touch(int *x, int *y)
+{
+   if (touch_held)
+   {
+      *x = touch_x;
+      *y = touch_y;
+   }
+   return touch_held;
+}
+
+/* SDL would show each window as soon as it is drawn.  Both have to be there
+ * first, or the GamePad would flicker between them. */
+Uint32 plat_window_flags(void)
+{
+   return SDL_WINDOW_WIIU_PREVENT_SWAP;
+}
+
+Uint32 plat_pad_window_flags(void)
+{
+   return SDL_WINDOW_WIIU_PREVENT_SWAP | SDL_WINDOW_WIIU_GAMEPAD_ONLY;
+}
+
+void plat_swap(void)
+{
+   GX2SwapScanBuffers();
+   GX2Flush();
+}
+
+void plat_screens(int tv, int gamepad)
+{
+   GX2SetTVEnable(tv ? TRUE : FALSE);
+   GX2SetDRCEnable(gamepad ? TRUE : FALSE);
+}
+
+const char *plat_sd_root(void)  { return sd_root; }
 const char *plat_data_dir(void) { return data_dir; }
 
 /* Writes "return value" into the code area, then calls it. */

@@ -67,6 +67,8 @@ static const uint8_t teamTapRow1[16]    = {  0, 3, 0, 2, 2, 1, 2, 0, 1, 0, 1, 1,
 static bool teamTapAttached[2] = { false, false };
 
 static uint8_t joystick_ram[4];
+bool     joypadDirectOn;
+uint32_t joypadDirect;
 uint8_t joypad0Buttons[JOYPAD_BUTTON_SLOTS];
 uint8_t joypad1Buttons[JOYPAD_BUTTON_SLOTS];
 bool audioEnabled     = false;

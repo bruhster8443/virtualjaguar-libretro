@@ -42,6 +42,11 @@ enum
    BUTTON_LAST = 20
 };
 
+/* A frontend linked with the core can hand over pad 1's own buttons, bit
+ * 1 << BUTTON_x each, instead of going through the RetroPad mapping. */
+extern bool     joypadDirectOn;
+extern uint32_t joypadDirect;
+
 /* Team Tap (4-Player Adaptor, #513).
  *
  * TR10 "4-Player Adaptor (Team Tap)": the adaptor demultiplexes the four
